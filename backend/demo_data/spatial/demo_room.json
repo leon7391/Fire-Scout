@@ -1,0 +1,117 @@
+{
+    "schema_version": 1,
+    "map_id": "demo_room",
+    "frame_id": "map",
+    "is_simulated": true,
+    "zones": [
+        {
+            "zone_id": "zone_01",
+            "name": "Sensor Zone 01",
+            "sensor_node_ids": [
+                "firescout_node_01"
+            ],
+            "related_edge_ids": [
+                "edge_A1_A2"
+            ]
+        }
+    ],
+    "graph": {
+        "coordinate_mode": "schematic_normalized",
+        "nodes": [
+            {
+                "id": "S",
+                "u": 0.05,
+                "v": 0.50
+            },
+            {
+                "id": "A1",
+                "u": 0.25,
+                "v": 0.15
+            },
+            {
+                "id": "A2",
+                "u": 0.75,
+                "v": 0.15
+            },
+            {
+                "id": "B1",
+                "u": 0.25,
+                "v": 0.85
+            },
+            {
+                "id": "B2",
+                "u": 0.75,
+                "v": 0.85
+            },
+            {
+                "id": "E",
+                "u": 0.95,
+                "v": 0.50
+            }
+        ],
+        "edges": [
+            {
+                "id": "edge_S_A1",
+                "source": "S",
+                "target": "A1",
+                "route_id": "A",
+                "state": "UNKNOWN"
+            },
+            {
+                "id": "edge_A1_A2",
+                "source": "A1",
+                "target": "A2",
+                "route_id": "A",
+                "state": "UNKNOWN"
+            },
+            {
+                "id": "edge_A2_E",
+                "source": "A2",
+                "target": "E",
+                "route_id": "A",
+                "state": "UNKNOWN"
+            },
+            {
+                "id": "edge_S_B1",
+                "source": "S",
+                "target": "B1",
+                "route_id": "B",
+                "state": "UNKNOWN"
+            },
+            {
+                "id": "edge_B1_B2",
+                "source": "B1",
+                "target": "B2",
+                "route_id": "B",
+                "state": "UNKNOWN"
+            },
+            {
+                "id": "edge_B2_E",
+                "source": "B2",
+                "target": "E",
+                "route_id": "B",
+                "state": "UNKNOWN"
+            }
+        ]
+    },
+    "observation_poses": [
+        {
+            "id": "obs_A1_A2",
+            "edge_id": "edge_A1_A2",
+            "frame_id": "map",
+            "x": -1.2,
+            "y": 0.5,
+            "yaw": 0.0,
+            "is_simulated": true
+        },
+        {
+            "id": "obs_B1_B2",
+            "edge_id": "edge_B1_B2",
+            "frame_id": "map",
+            "x": 1.0,
+            "y": -1.5,
+            "yaw": 0.0,
+            "is_simulated": true
+        }
+    ]
+}

@@ -1,0 +1,108 @@
+.fs-demo {
+    margin-top: 24px;
+}
+
+.fs-demo-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    flex-wrap: wrap;
+    margin-bottom: 20px;
+}
+
+.fs-demo-label {
+    font-size: 12px;
+    font-weight: 700;
+    color: #fbbf24;
+    border: 1px solid #92400e;
+    background: #422006;
+    padding: 8px 12px;
+    border-radius: 8px;
+}
+
+.fs-demo-buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+}
+
+.fs-demo-buttons button,
+.fs-demo-reset {
+    background: #1e293b;
+    border: 1px solid #475569;
+    border-radius: 8px;
+    padding: 10px 14px;
+    color: #e2e8f0;
+    cursor: pointer;
+}
+
+.fs-demo-buttons button.active {
+    background: #164e63;
+    border-color: #38bdf8;
+    color: #e0f2fe;
+}
+
+.fs-demo-graph {
+    margin-top: 20px;
+    background: #0b1220;
+    border: 1px solid #334155;
+    border-radius: 12px;
+    padding: 16px;
+}
+
+.fs-demo-graph svg {
+    display: block;
+    width: 100%;
+    max-height: 350px;
+}
+
+.fs-demo-result {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
+    margin-top: 20px;
+}
+
+.fs-demo-result>div {
+    background: #0f172a;
+    border: 1px solid #334155;
+    padding: 14px;
+    border-radius: 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    overflow-wrap: anywhere;
+}
+
+.fs-demo-result span {
+    font-size: 12px;
+    color: #94a3b8;
+}
+
+.fs-demo-result strong {
+    font-size: 14px;
+}
+
+.fs-demo-description {
+    color: #e2e8f0;
+    margin-top: 20px;
+}
+
+.fs-demo-disclaimer {
+    font-size: 12px;
+    color: #fbbf24;
+    margin: 12px 0 20px;
+}
+
+@media (max-width: 700px) {
+    .fs-demo-result {
+        grid-template-columns: 1fr 1fr;
+    }
+}
+
+@media (max-width: 460px) {
+    .fs-demo-result {
+        grid-template-columns: 1fr;
+    }
+}

@@ -3,3 +3,5 @@ python-dotenv>=1,<2
 fastapi
 uvicorn[standard]
 sqlalchemy>=2,<3
+PyYAML>=6,<7
+Pillow>=11,<13
