@@ -1,0 +1,93 @@
+
+.fs-incident {
+  margin-top: 24px;
+}
+
+.fs-incident-header,
+.fs-incident-section-title {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-bottom: 18px;
+}
+
+.fs-incident-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 14px;
+  margin-bottom: 20px;
+}
+
+.fs-incident-controls label {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 13px;
+  color: #94a3b8;
+}
+
+.fs-incident-controls input,
+.fs-incident-controls select {
+  background: #0f172a;
+  color: #e2e8f0;
+  border: 1px solid #475569;
+  border-radius: 8px;
+  padding: 10px;
+}
+
+.fs-incident-controls button {
+  padding: 11px 16px;
+  background: #155e75;
+  color: white;
+  border: 1px solid #38bdf8;
+  border-radius: 8px;
+  cursor: pointer;
+}
+
+.fs-incident-controls button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.fs-incident-success {
+  background: #102c27;
+  border: 1px solid #276749;
+  border-radius: 10px;
+  padding: 16px;
+  margin-bottom: 20px;
+  overflow-wrap: anywhere;
+}
+
+.fs-incident-success p {
+  margin: 7px 0;
+  font-size: 13px;
+}
+
+.fs-incident-table-wrap {
+  overflow-x: auto;
+}
+
+.fs-incident-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+}
+
+.fs-incident-table th,
+.fs-incident-table td {
+  text-align: left;
+  padding: 12px;
+  border-bottom: 1px solid #334155;
+  overflow-wrap: anywhere;
+}
+
+.fs-incident-table th {
+  color: #94a3b8;
+}
+
+.fs-incident-table td {
+  color: #e2e8f0;
+}
