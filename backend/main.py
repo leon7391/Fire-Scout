@@ -13,6 +13,8 @@ from .routes.maps import router as maps_router
 from .routes.spatial import router as spatial_router
 from .routes.demo_missions import router as demo_missions_router
 from .routes.demo_evidence import router as demo_evidence_router
+from .routes.demo_routes import router as demo_routes_router
+from .routes.demo_incidents import router as demo_incidents_router
 
 app = FastAPI(
     title="FIRE SCOUT API",
@@ -25,6 +27,8 @@ app.include_router(monitoring_router)
 app.include_router(spatial_router)
 app.include_router(demo_missions_router)
 app.include_router(demo_evidence_router)
+app.include_router(demo_routes_router)
+app.include_router(demo_incidents_router)
 
 app.add_middleware(
     CORSMiddleware,

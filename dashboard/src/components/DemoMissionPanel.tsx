@@ -73,7 +73,13 @@ function getNode(id: string) {
     return node
 }
 
-export default function DemoMissionPanel() {
+type Props = {
+    evidenceRevision: number
+}
+
+export default function DemoMissionPanel({
+    evidenceRevision
+}: Props) {
     const [mode, setMode] = useState<Mode>('scenario')
     const [scenario, setScenario] = useState<Scenario>('D1')
 
@@ -83,6 +89,12 @@ export default function DemoMissionPanel() {
     const [loading, setLoading] = useState(true)
     const [routeError, setRouteError] = useState('')
     const [missionError, setMissionError] = useState('')
+
+    useEffect(() => {
+        if (evidenceRevision > 0) {
+            setMode('evidence')
+        }
+    }, [evidenceRevision])
 
     useEffect(() => {
         let active = true
@@ -137,7 +149,7 @@ export default function DemoMissionPanel() {
             active = false
             window.clearInterval(timer)
         }
-    }, [mode, scenario])
+    }, [mode, scenario, evidenceRevision])
 
     useEffect(() => {
         let active = true

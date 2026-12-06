@@ -15,6 +15,9 @@ import NodeOverview from './components/NodeOverview'
 import EventMonitoring from './components/EventMonitoring'
 import RobotMap from './components/RobotMap'
 import './index.css'
+import DemoMissionPanel from './components/DemoMissionPanel'
+import DemoMissionWorkflow from './components/DemoMissionWorkflow'
+import DemoIncidentPanel from './components/DemoIncidentPanel'
 
 // TYPES
 type NodeInfo = {
@@ -210,6 +213,15 @@ export default function App() {
 
   const [readingError, setReadingError] =
     useState<string>('')
+  const [
+    selectedDemoMissionId,
+    setSelectedDemoMissionId
+  ] = useState<string | null>(null)
+
+  const [
+    evidenceRevision,
+    setEvidenceRevision
+  ] = useState(0)
 
   // FETCH ALL NODES
   useEffect(() => {
@@ -426,8 +438,23 @@ export default function App() {
       {/* DASHBOARD V4 - LIDAR / SLAM MAP */}
 
       <RobotMap nodes={nodes} />
+      {/* SIMULATED MISSION / ROUTE DEMONSTRATION */}
+      {/* CP7-D3 — END-TO-END DEMO */}
 
-      {/* SELECTED NODE DETAILS */}
+      <DemoIncidentPanel
+        onMissionSelected={setSelectedDemoMissionId}
+      />
+
+      <DemoMissionWorkflow
+        selectedMissionId={selectedDemoMissionId}
+        onEvidenceSubmitted={() => {
+          setEvidenceRevision(prev => prev + 1)
+        }}
+      />
+
+      <DemoMissionPanel
+        evidenceRevision={evidenceRevision}
+      />
 
       <section className="card">
         <div className="node-heading">
@@ -444,8 +471,8 @@ export default function App() {
 
           <span
             className={`status ${currentStatus === 'online'
-                ? 'online'
-                : 'offline'
+              ? 'online'
+              : 'offline'
               }`}
           >
             {currentStatus.toUpperCase()}
