@@ -21,6 +21,100 @@
     font-weight: 700;
 }
 
+.fs-robot-live {
+    margin-bottom: 18px;
+    padding: 14px 16px;
+    border: 1px solid #34445b;
+    border-radius: 10px;
+    background: #0d1727;
+}
+
+.fs-robot-live-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 10px;
+    margin-bottom: 12px;
+}
+
+.fs-robot-live-title {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    font-size: 14px;
+}
+
+.fs-robot-live-reason {
+    font-size: 12px;
+    color: #94a3b8;
+}
+
+.fs-robot-live-empty {
+    margin: 0;
+    font-size: 13px;
+}
+
+.fs-robot-badge {
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+}
+
+.fs-robot-badge.online,
+.fs-robot-badge.pose-fresh {
+    background: rgba(16, 185, 129, 0.18);
+    color: #34d399;
+    border: 1px solid rgba(52, 211, 153, 0.4);
+}
+
+.fs-robot-badge.offline {
+    background: rgba(239, 68, 68, 0.18);
+    color: #f87171;
+    border: 1px solid rgba(248, 113, 113, 0.4);
+}
+
+.fs-robot-badge.pose-stale {
+    background: rgba(245, 158, 11, 0.18);
+    color: #fbbf24;
+    border: 1px solid rgba(251, 191, 36, 0.4);
+}
+
+.fs-robot-badge.unknown,
+.fs-robot-badge.pose-unavailable {
+    background: rgba(148, 163, 184, 0.16);
+    color: #cbd5e1;
+    border: 1px solid rgba(148, 163, 184, 0.35);
+}
+
+.fs-robot-live-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 10px 16px;
+}
+
+.fs-robot-live-grid > div {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+}
+
+.fs-robot-live-grid span {
+    font-size: 11px;
+    color: #94a3b8;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+}
+
+.fs-robot-live-grid strong {
+    font-size: 13px;
+    color: #e8edf5;
+    word-break: break-word;
+}
+
 .fs-map-empty {
     min-height: 360px;
     display: flex;
