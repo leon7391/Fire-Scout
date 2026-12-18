@@ -186,7 +186,7 @@ export default function RobotMap({
 
         const timer = window.setInterval(() => {
             void loadMap()
-        }, 15000)
+        }, 3000)
 
         return () => {
             active = false
@@ -359,7 +359,9 @@ export default function RobotMap({
                     {map?.available
                         ? map.source === 'demo'
                             ? 'DEMO MAP'
-                            : 'ROS MAP LOADED'
+                            : map.source === 'ros2_live_slam'
+                                ? 'LIVE SLAM MAP'
+                                : 'ROS MAP LOADED'
                         : 'WAITING FOR MAP'}
                 </span>
             </div>
@@ -546,7 +548,7 @@ export default function RobotMap({
                                 aria-label="FIRE SCOUT occupancy map"
                             >
                                 <image
-                                    href={map.image_url}
+                                    href={`${map.image_url}?v=${encodeURIComponent(map.updated_at)}`}
                                     x="0"
                                     y="0"
                                     width={map.width}
@@ -731,7 +733,7 @@ export default function RobotMap({
             )}
 
             <div className="fs-map-footer">
-                <span>Map refresh: 15s · Robot poll: 2s</span>
+                <span>Map poll: 3s · Robot poll: 2s</span>
                 <span>
                     Robot pose:{' '}
                     {robot

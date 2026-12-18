@@ -1,4 +1,7 @@
 
+import base64
+import binascii
+import io
 import json
 import math
 import os
@@ -10,20 +13,25 @@ from pathlib import Path
 
 import paho.mqtt.client as mqtt
 from dotenv import load_dotenv
+from PIL import Image, UnidentifiedImageError
 
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 DB_PATH = BASE_DIR / "data" / "robot_live.sqlite3"
+MAP_DIR = BASE_DIR / "data" / "maps"
 
 load_dotenv(BASE_DIR / "backend" / ".env")
 
 MQTT_HOST = os.getenv("MQTT_HOST", "127.0.0.1")
 MQTT_PORT = int(os.getenv("MQTT_PORT", "1883"))
-MQTT_USER = os.environ["MQTT_USER"]
-MQTT_PASSWORD = os.environ["MQTT_PASSWORD"]
 
 ROBOT_ID = "robot01"
 TOPIC_BASE = f"firescout/robot/{ROBOT_ID}"
+
+MAX_TELEMETRY_BYTES = 4096
+MAX_MAP_PAYLOAD_BYTES = 2 * 1024 * 1024
+MAX_MAP_DIMENSION = 4096
+LIVE_MAP_ID = f"live_{ROBOT_ID}"
 
 
 def utc_now():
@@ -49,10 +57,11 @@ def validate_timestamp(value, max_age=10):
     return dt.astimezone(timezone.utc).isoformat()
 
 
-def init_db():
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+def init_db(db_path=DB_PATH):
+    db_path = Path(db_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
 
-    with closing(sqlite3.connect(DB_PATH)) as db:
+    with closing(sqlite3.connect(db_path)) as db:
         db.execute("PRAGMA journal_mode=WAL")
 
         db.execute("""
@@ -75,13 +84,114 @@ def init_db():
         db.commit()
 
 
-def save_message(kind, data):
+def save_live_map(data, map_dir=MAP_DIR):
+    if data.get("robot_id") != ROBOT_ID:
+        raise ValueError("Unexpected robot_id")
+
+    if (
+        data.get("frame_id") != "map"
+        or data.get("is_simulated") is not False
+        or data.get("encoding") != "png_base64"
+    ):
+        raise ValueError("Invalid live map metadata")
+
+    timestamp = validate_timestamp(data.get("timestamp"), 15)
+
+    width = data.get("width")
+    height = data.get("height")
+    if (
+        type(width) is not int
+        or type(height) is not int
+        or not (1 <= width <= MAX_MAP_DIMENSION)
+        or not (1 <= height <= MAX_MAP_DIMENSION)
+    ):
+        raise ValueError("Invalid map dimensions")
+
+    resolution = float(data["resolution"])
+    origin_raw = data.get("origin")
+    if (
+        not math.isfinite(resolution)
+        or resolution <= 0
+        or not isinstance(origin_raw, list)
+        or len(origin_raw) != 3
+    ):
+        raise ValueError("Invalid map geometry")
+
+    origin = [float(v) for v in origin_raw]
+    if not all(math.isfinite(v) for v in origin):
+        raise ValueError("Invalid map origin values")
+
+    encoded = data.get("image_base64")
+    if not isinstance(encoded, str) or not encoded:
+        raise ValueError("Missing image_base64")
+
+    try:
+        raw_png = base64.b64decode(encoded, validate=True)
+    except (ValueError, binascii.Error) as exc:
+        raise ValueError("Invalid base64 map payload") from exc
+
+    if len(raw_png) > MAX_MAP_PAYLOAD_BYTES:
+        raise ValueError("Decoded map image too large")
+
+    try:
+        with Image.open(io.BytesIO(raw_png)) as img:
+            if img.format != "PNG":
+                raise ValueError("Map image must be PNG")
+            if img.size != (width, height):
+                raise ValueError(
+                    f"PNG size {img.size} does not match "
+                    f"metadata {(width, height)}"
+                )
+            rgb_image = img.convert("RGB")
+    except UnidentifiedImageError as exc:
+        raise ValueError("Corrupted PNG map image") from exc
+
+    map_dir = Path(map_dir)
+    map_dir.mkdir(parents=True, exist_ok=True)
+
+    final_image = map_dir / f"{LIVE_MAP_ID}.png"
+    temp_image = map_dir / f"{LIVE_MAP_ID}.tmp.png"
+    temp_manifest = map_dir / "latest.json.tmp"
+    final_manifest = map_dir / "latest.json"
+
+    try:
+        rgb_image.save(temp_image, format="PNG")
+        os.replace(temp_image, final_image)
+
+        manifest = {
+            "map_id": LIVE_MAP_ID,
+            "frame_id": "map",
+            "width": width,
+            "height": height,
+            "resolution": resolution,
+            "origin": origin,
+            "updated_at": timestamp,
+            "source": str(data.get("source") or "ros2_live_slam"),
+        }
+
+        temp_manifest.write_text(
+            json.dumps(manifest, indent=2),
+            encoding="utf-8"
+        )
+        os.replace(temp_manifest, final_manifest)
+        return manifest
+    finally:
+        if temp_image.exists():
+            temp_image.unlink()
+        if temp_manifest.exists():
+            temp_manifest.unlink()
+
+
+def save_message(kind, data, db_path=DB_PATH, map_dir=MAP_DIR):
+    if kind == "map":
+        return save_live_map(data, map_dir=map_dir)
+
     if data.get("robot_id") != ROBOT_ID:
         raise ValueError("Unexpected robot_id")
 
     received_at = utc_now()
 
-    with closing(sqlite3.connect(DB_PATH, timeout=10)) as db:
+    with closing(sqlite3.connect(db_path, timeout=10)) as db:
         db.execute("""
             INSERT OR IGNORE INTO robot_live_state
                 (robot_id, connection_state)
@@ -171,17 +281,23 @@ def on_connect(client, userdata, flags, reason_code, properties):
         qos=1
     )
 
-    print("[MQTT] Subscribed robot01 topics", flush=True)
+    print("[MQTT] Subscribed robot01 topics (status, heartbeat, pose, map)", flush=True)
 
 
 def on_message(client, userdata, message):
     kind = message.topic.rsplit("/", 1)[-1]
 
-    if kind not in ("status", "heartbeat", "pose"):
+    if kind not in ("status", "heartbeat", "pose", "map"):
         return
 
+    max_bytes = (
+        MAX_MAP_PAYLOAD_BYTES
+        if kind == "map"
+        else MAX_TELEMETRY_BYTES
+    )
+
     try:
-        if len(message.payload) > 4096:
+        if len(message.payload) > max_bytes:
             raise ValueError("Payload too large")
 
         data = json.loads(message.payload.decode("utf-8"))
@@ -189,13 +305,21 @@ def on_message(client, userdata, message):
         if not isinstance(data, dict):
             raise ValueError("Payload is not an object")
 
-        save_message(kind, data)
+        result = save_message(kind, data)
 
-        print(f"[RECV] {kind}: {data}", flush=True)
+        if kind == "map":
+            print(
+                f"[RECV] map: {result['width']}x{result['height']} "
+                f"res={result['resolution']} updated={result['updated_at']}",
+                flush=True
+            )
+        else:
+            print(f"[RECV] {kind}: {data}", flush=True)
 
     except (
         ValueError, TypeError, KeyError,
-        UnicodeError, sqlite3.Error
+        UnicodeError, json.JSONDecodeError,
+        OSError, sqlite3.Error
     ) as exc:
         print(
             f"[REJECT] {message.topic}: {exc}",
@@ -204,6 +328,9 @@ def on_message(client, userdata, message):
 
 
 def main():
+    mqtt_user = os.environ["MQTT_USER"]
+    mqtt_password = os.environ["MQTT_PASSWORD"]
+
     init_db()
 
     client = mqtt.Client(
@@ -213,8 +340,8 @@ def main():
     )
 
     client.username_pw_set(
-        MQTT_USER,
-        MQTT_PASSWORD
+        mqtt_user,
+        mqtt_password
     )
 
     client.on_connect = on_connect
