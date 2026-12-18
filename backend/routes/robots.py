@@ -1,4 +1,5 @@
 
+import json
 import math
 import os
 import re
@@ -65,7 +66,54 @@ def is_finite_number(value) -> bool:
         return False
 
 
-def compute_robot_state(row: dict, now: datetime | None = None) -> dict:
+def compute_obstacles_state(
+    obs_row: dict | None,
+    connection_status: str,
+    now: datetime,
+) -> dict:
+    if obs_row is None:
+        return {
+            "status": "unavailable",
+            "frame_id": None,
+            "source": None,
+            "last_scan_at": None,
+            "age_seconds": None,
+            "point_count": 0,
+            "points": [],
+        }
+
+    scan_age = parse_age_seconds(obs_row.get("last_scan_at"), now)
+    scan_fresh = (
+        connection_status == "ONLINE"
+        and scan_age is not None
+        and -MAX_FUTURE_SKEW <= scan_age <= ROBOT_POSE_TIMEOUT
+    )
+
+    points = []
+    if scan_fresh:
+        try:
+            parsed = json.loads(obs_row.get("points_json") or "[]")
+            if isinstance(parsed, list):
+                points = parsed
+        except (ValueError, TypeError):
+            points = []
+
+    return {
+        "status": "fresh" if scan_fresh else "stale",
+        "frame_id": obs_row.get("frame_id"),
+        "source": obs_row.get("source"),
+        "last_scan_at": obs_row.get("last_scan_at"),
+        "age_seconds": round(scan_age, 3) if scan_age is not None else None,
+        "point_count": len(points) if scan_fresh else int(obs_row.get("point_count") or 0),
+        "points": points,
+    }
+
+
+def compute_robot_state(
+    row: dict,
+    obs_row: dict | None = None,
+    now: datetime | None = None
+) -> dict:
     current = now or datetime.now(timezone.utc)
 
     raw_state = str(row.get("connection_state") or "UNKNOWN").upper()
@@ -172,6 +220,7 @@ def compute_robot_state(row: dict, now: datetime | None = None) -> dict:
             round(float(tf_age), 3) if is_finite_number(tf_age) else None
         ),
         "pose": pose_payload,
+        "obstacles": compute_obstacles_state(obs_row, connection_status, current),
         "timeouts": {
             "heartbeat_seconds": ROBOT_HEARTBEAT_TIMEOUT,
             "pose_seconds": ROBOT_POSE_TIMEOUT,
@@ -180,7 +229,7 @@ def compute_robot_state(row: dict, now: datetime | None = None) -> dict:
     }
 
 
-def fetch_robot_rows(robot_id: str | None = None) -> list[dict]:
+def fetch_robot_rows(robot_id: str | None = None) -> list[tuple[dict, dict | None]]:
     db_path = get_db_path()
     if not db_path.is_file():
         return []
@@ -189,13 +238,18 @@ def fetch_robot_rows(robot_id: str | None = None) -> list[dict]:
         with closing(sqlite3.connect(db_path, timeout=5)) as db:
             db.row_factory = sqlite3.Row
 
-            table = db.execute("""
-                SELECT name FROM sqlite_master
-                WHERE type = 'table' AND name = 'robot_live_state'
-            """).fetchone()
+            tables = {
+                r[0]
+                for r in db.execute("""
+                    SELECT name FROM sqlite_master
+                    WHERE type = 'table'
+                """).fetchall()
+            }
 
-            if table is None:
+            if "robot_live_state" not in tables:
                 return []
+
+            has_obs = "robot_live_obstacles" in tables
 
             if robot_id is None:
                 rows = db.execute("""
@@ -203,7 +257,11 @@ def fetch_robot_rows(robot_id: str | None = None) -> list[dict]:
                     FROM robot_live_state
                     ORDER BY robot_id
                 """).fetchall()
-                return [dict(r) for r in rows]
+                obs_by_id = {}
+                if has_obs:
+                    for o in db.execute("SELECT * FROM robot_live_obstacles").fetchall():
+                        obs_by_id[o["robot_id"]] = dict(o)
+                return [(dict(r), obs_by_id.get(r["robot_id"])) for r in rows]
 
             row = db.execute("""
                 SELECT *
@@ -211,7 +269,19 @@ def fetch_robot_rows(robot_id: str | None = None) -> list[dict]:
                 WHERE robot_id = ?
             """, (robot_id,)).fetchone()
 
-            return [dict(row)] if row is not None else []
+            if row is None:
+                return []
+
+            obs_row = None
+            if has_obs:
+                obs = db.execute("""
+                    SELECT *
+                    FROM robot_live_obstacles
+                    WHERE robot_id = ?
+                """, (robot_id,)).fetchone()
+                obs_row = dict(obs) if obs is not None else None
+
+            return [(dict(row), obs_row)]
 
     except sqlite3.Error as exc:
         raise HTTPException(
@@ -223,7 +293,7 @@ def fetch_robot_rows(robot_id: str | None = None) -> list[dict]:
 @router.get("")
 def list_robots():
     rows = fetch_robot_rows()
-    items = [compute_robot_state(row) for row in rows]
+    items = [compute_robot_state(row, obs_row) for row, obs_row in rows]
     return {
         "count": len(items),
         "items": items
@@ -246,4 +316,5 @@ def get_robot(robot_id: str):
             detail="Robot not found"
         )
 
-    return compute_robot_state(rows[0])
+    row, obs_row = rows[0]
+    return compute_robot_state(row, obs_row)

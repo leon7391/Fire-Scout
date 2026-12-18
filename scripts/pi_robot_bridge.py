@@ -7,6 +7,7 @@ Single ROS 2 node publishing all robot telemetry over one MQTT connection:
   - firescout/robot/<ROBOT_ID>/heartbeat  (periodic TF health + timestamp)
   - firescout/robot/<ROBOT_ID>/pose       (TF2 map -> base_link pose)
   - firescout/robot/<ROBOT_ID>/map        (live /map OccupancyGrid as PNG base64)
+  - firescout/robot/<ROBOT_ID>/obstacles  (live /scan LiDAR hit points in map frame)
 
 No Pillow/NumPy required on Raspberry Pi (uses Python stdlib zlib + struct).
 
@@ -167,6 +168,66 @@ def build_map_payload(
     }
 
 
+def extract_scan_points_map_frame(
+    ranges,
+    angle_min: float,
+    angle_increment: float,
+    range_min: float,
+    range_max: float,
+    tf_x: float,
+    tf_y: float,
+    tf_yaw: float,
+    max_points: int = 180,
+) -> list[list[float]]:
+    """Project valid LaserScan ranges from laser frame into map frame (x, y) meters."""
+    min_r = max(0.05, float(range_min))
+    max_r = min(12.0, float(range_max)) if range_max > 0 else 12.0
+
+    valid = []
+    for idx, r in enumerate(ranges):
+        rv = float(r)
+        if math.isfinite(rv) and min_r <= rv <= max_r:
+            valid.append((idx, rv))
+
+    if not valid:
+        return []
+
+    stride = max(1, len(valid) // max(1, max_points))
+    sampled = valid[::stride][:max_points]
+
+    c = math.cos(tf_yaw)
+    s = math.sin(tf_yaw)
+
+    points = []
+    for idx, rv in sampled:
+        angle = angle_min + idx * angle_increment
+        lx = rv * math.cos(angle)
+        ly = rv * math.sin(angle)
+        mx = tf_x + c * lx - s * ly
+        my = tf_y + s * lx + c * ly
+        if math.isfinite(mx) and math.isfinite(my):
+            points.append([round(mx, 3), round(my, 3)])
+
+    return points
+
+
+def build_obstacles_payload(
+    robot_id: str,
+    frame_id: str,
+    points: list[list[float]],
+    timestamp: str | None = None,
+) -> dict:
+    return {
+        "robot_id": robot_id,
+        "frame_id": frame_id or "map",
+        "source": "lidar_scan",
+        "is_simulated": False,
+        "timestamp": timestamp or utc_now_iso(),
+        "point_count": len(points),
+        "points": points,
+    }
+
+
 def _try_load_dotenv():
     try:
         from dotenv import load_dotenv
@@ -198,6 +259,7 @@ def main():
     from rclpy.node import Node
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
     from rclpy.time import Time
+    from sensor_msgs.msg import LaserScan
     from tf2_ros import Buffer, TransformException, TransformListener
 
     mqtt_host = os.getenv("MQTT_HOST", "10.81.124.4")
@@ -209,10 +271,13 @@ def main():
     map_frame = os.getenv("MAP_FRAME", "map")
     base_frame = os.getenv("BASE_FRAME", "base_link")
     ros_map_topic = os.getenv("ROS_MAP_TOPIC", "/map")
+    ros_scan_topic = os.getenv("ROS_SCAN_TOPIC", "/scan")
 
     pose_interval = float(os.getenv("POSE_PUBLISH_INTERVAL", "1.0"))
     heartbeat_interval = float(os.getenv("HEARTBEAT_INTERVAL", "2.0"))
     map_interval = float(os.getenv("MAP_PUBLISH_INTERVAL", "3.0"))
+    obstacle_interval = float(os.getenv("OBSTACLE_PUBLISH_INTERVAL", "1.0"))
+    max_obstacle_points = int(os.getenv("MAX_OBSTACLE_POINTS", "180"))
     max_tf_age = float(os.getenv("MAX_TF_AGE_SECONDS", "2.0"))
 
     topic_base = f"firescout/robot/{robot_id}"
@@ -220,6 +285,7 @@ def main():
     topic_heartbeat = f"{topic_base}/heartbeat"
     topic_pose = f"{topic_base}/pose"
     topic_map = f"{topic_base}/map"
+    topic_obstacles = f"{topic_base}/obstacles"
 
     class FireScoutRobotBridge(Node):
         def __init__(self):
@@ -230,6 +296,7 @@ def main():
             self.latest_map_msg = None
             self.has_unsent_map = False
             self.last_map_publish_mono = 0.0
+            self.last_obstacle_publish_mono = 0.0
 
             self.tf_buffer = Buffer()
             self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -260,6 +327,17 @@ def main():
                 map_qos,
             )
 
+            scan_qos = QoSProfile(
+                depth=5,
+                reliability=ReliabilityPolicy.BEST_EFFORT,
+            )
+            self.scan_sub = self.create_subscription(
+                LaserScan,
+                ros_scan_topic,
+                self._on_scan,
+                scan_qos,
+            )
+
             self.pose_timer = self.create_timer(
                 pose_interval, self._publish_pose
             )
@@ -273,7 +351,7 @@ def main():
             self.get_logger().info(
                 f"Unified FIRE SCOUT bridge started for {robot_id} -> "
                 f"mqtt://{mqtt_host}:{mqtt_port}/{topic_base}/+ "
-                f"(TF {map_frame}->{base_frame}, map={ros_map_topic})"
+                f"(TF {map_frame}->{base_frame}, map={ros_map_topic}, scan={ros_scan_topic})"
             )
 
         def _on_mqtt_connect(self, client, userdata, flags, rc, properties=None):
@@ -349,6 +427,58 @@ def main():
                 json.dumps(payload, separators=(",", ":")),
                 qos=1,
             )
+
+        def _on_scan(self, msg: LaserScan):
+            if not self.mqtt_connected:
+                return
+
+            now_mono = time.monotonic()
+            if (
+                self.last_obstacle_publish_mono > 0.0
+                and (now_mono - self.last_obstacle_publish_mono)
+                < obstacle_interval
+            ):
+                return
+
+            scan_frame = msg.header.frame_id.lstrip("/") or base_frame
+            try:
+                tf = self.tf_buffer.lookup_transform(
+                    map_frame,
+                    scan_frame,
+                    Time(),
+                    timeout=Duration(seconds=0.05),
+                )
+            except TransformException:
+                return
+
+            t = tf.transform.translation
+            r = tf.transform.rotation
+            tf_yaw = quaternion_to_yaw(r.x, r.y, r.z, r.w)
+
+            points = extract_scan_points_map_frame(
+                ranges=msg.ranges,
+                angle_min=float(msg.angle_min),
+                angle_increment=float(msg.angle_increment),
+                range_min=float(msg.range_min),
+                range_max=float(msg.range_max),
+                tf_x=float(t.x),
+                tf_y=float(t.y),
+                tf_yaw=tf_yaw,
+                max_points=max_obstacle_points,
+            )
+
+            payload = build_obstacles_payload(
+                robot_id=robot_id,
+                frame_id=map_frame,
+                points=points,
+            )
+            result = self.client.publish(
+                topic_obstacles,
+                json.dumps(payload, separators=(",", ":")),
+                qos=0,
+            )
+            if result.rc == 0:
+                self.last_obstacle_publish_mono = now_mono
 
         def _on_map(self, msg: OccupancyGrid):
             self.latest_map_msg = msg

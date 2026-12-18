@@ -37,6 +37,16 @@ type RobotPose = {
     pose_source: string
 }
 
+type RobotObstacles = {
+    status: 'fresh' | 'stale' | 'unavailable'
+    frame_id: string | null
+    source: string | null
+    last_scan_at: string | null
+    age_seconds: number | null
+    point_count: number
+    points: [number, number][]
+}
+
 type RobotLiveState = {
     robot_id: string
     connection_status: 'ONLINE' | 'OFFLINE' | 'UNKNOWN'
@@ -55,6 +65,7 @@ type RobotLiveState = {
     pose_age_seconds: number | null
     tf_age_seconds: number | null
     pose: RobotPose | null
+    obstacles?: RobotObstacles
 }
 
 type Props = {
@@ -152,6 +163,7 @@ export default function RobotMap({
     const [robot, setRobot] = useState<RobotLiveState | null>(null)
     const [robotLoading, setRobotLoading] = useState(true)
     const [robotError, setRobotError] = useState('')
+    const [showObstacles, setShowObstacles] = useState(true)
 
     useEffect(() => {
         let active = true
@@ -329,6 +341,44 @@ export default function RobotMap({
         !showRealRobotMarker
     )
 
+    const obstaclePixels = (() => {
+        if (
+            !showObstacles ||
+            !map?.available ||
+            !robot?.obstacles ||
+            robot.obstacles.status !== 'fresh' ||
+            robot.obstacles.frame_id !== map.frame_id ||
+            (isDemoMap && robot.pose_status !== 'fresh')
+        ) {
+            return []
+        }
+
+        const out: { x: number; y: number }[] = []
+        for (const [mx, my] of robot.obstacles.points) {
+            if (!Number.isFinite(mx) || !Number.isFinite(my)) continue
+            const p = worldToPixel(
+                mx,
+                my,
+                map.origin,
+                map.resolution,
+                map.height
+            )
+            if (
+                p.x >= 0 &&
+                p.x <= map.width &&
+                p.y >= 0 &&
+                p.y <= map.height
+            ) {
+                out.push(p)
+            }
+        }
+        return out
+    })()
+
+    const obstacleDotRadius = map?.available
+        ? Math.max(1.8, markerRadius * 0.42)
+        : 2
+
     const connectionBadgeClass = !robot
         ? 'unknown'
         : robot.connection_status === 'ONLINE'
@@ -458,6 +508,16 @@ export default function RobotMap({
                                                     : `(${robotAlignment.pixel.x.toFixed(1)}, ${robotAlignment.pixel.y.toFixed(1)}) px`}
                             </strong>
                         </div>
+                        <div>
+                            <span>LiDAR Obstacles</span>
+                            <strong>
+                                {!robot.obstacles || robot.obstacles.status === 'unavailable'
+                                    ? 'No scan'
+                                    : robot.obstacles.status === 'fresh'
+                                        ? `${robot.obstacles.point_count} pts (LIVE)`
+                                        : 'Stale'}
+                            </strong>
+                        </div>
                     </div>
                 )}
             </div>
@@ -534,6 +594,13 @@ export default function RobotMap({
                             >
                                 Reset
                             </button>
+
+                            <button
+                                type="button"
+                                onClick={() => setShowObstacles((v) => !v)}
+                            >
+                                {showObstacles ? 'LiDAR: ON' : 'LiDAR: OFF'}
+                            </button>
                         </div>
                     </div>
 
@@ -554,6 +621,22 @@ export default function RobotMap({
                                     width={map.width}
                                     height={map.height}
                                 />
+
+                                {/* LIVE LIDAR OBSTACLE OVERLAY (NEW OBSTACLES ON STATIC MAP) */}
+                                {obstaclePixels.length > 0 && (
+                                    <g aria-label="Live LiDAR obstacle hits">
+                                        {obstaclePixels.map((pt, idx) => (
+                                            <circle
+                                                key={idx}
+                                                cx={pt.x}
+                                                cy={pt.y}
+                                                r={obstacleDotRadius}
+                                                fill="#ef4444"
+                                                fillOpacity={0.9}
+                                            />
+                                        ))}
+                                    </g>
+                                )}
 
                                 {markers.map(({ node, x, y }) => (
                                     <g key={node.node_id}>
@@ -726,6 +809,7 @@ export default function RobotMap({
 
                     <p className="fs-map-note">
                         Green dot: Node Online · Orange dot: Node Offline ·
+                        Red dots: Live LiDAR obstacles (/scan) ·
                         Emerald arrow: Robot Live (TF2) · Amber dashed arrow: Robot Stale ·
                         Blue arrow: Simulated Demo Robot.
                     </p>

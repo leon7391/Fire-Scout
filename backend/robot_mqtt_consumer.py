@@ -29,6 +29,8 @@ ROBOT_ID = "robot01"
 TOPIC_BASE = f"firescout/robot/{ROBOT_ID}"
 
 MAX_TELEMETRY_BYTES = 4096
+MAX_OBSTACLE_PAYLOAD_BYTES = 65536
+MAX_OBSTACLE_POINTS = 500
 MAX_MAP_PAYLOAD_BYTES = 2 * 1024 * 1024
 MAX_MAP_DIMENSION = 4096
 LIVE_MAP_ID = f"live_{ROBOT_ID}"
@@ -78,6 +80,18 @@ def init_db(db_path=DB_PATH):
                 last_pose_at TEXT,
                 tf_age_seconds REAL,
                 pose_source TEXT
+            )
+        """)
+
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS robot_live_obstacles (
+                robot_id TEXT PRIMARY KEY,
+                frame_id TEXT NOT NULL,
+                source TEXT NOT NULL,
+                point_count INTEGER NOT NULL,
+                points_json TEXT NOT NULL,
+                last_scan_at TEXT NOT NULL,
+                received_at TEXT NOT NULL
             )
         """)
 
@@ -182,9 +196,88 @@ def save_live_map(data, map_dir=MAP_DIR):
             temp_manifest.unlink()
 
 
+def save_live_obstacles(data, db_path=DB_PATH):
+    if data.get("robot_id") != ROBOT_ID:
+        raise ValueError("Unexpected robot_id")
+
+    if (
+        data.get("frame_id") != "map"
+        or data.get("is_simulated") is not False
+    ):
+        raise ValueError("Invalid live obstacles metadata")
+
+    timestamp = validate_timestamp(data.get("timestamp"), 5)
+
+    raw_points = data.get("points")
+    if not isinstance(raw_points, list) or len(raw_points) > MAX_OBSTACLE_POINTS:
+        raise ValueError("Invalid obstacles point list")
+
+    cleaned = []
+    for item in raw_points:
+        if not isinstance(item, list) or len(item) != 2:
+            raise ValueError("Invalid obstacle point item")
+        px = float(item[0])
+        py = float(item[1])
+        if (
+            not math.isfinite(px)
+            or not math.isfinite(py)
+            or abs(px) > 500.0
+            or abs(py) > 500.0
+        ):
+            raise ValueError("Obstacle coordinates out of range")
+        cleaned.append([round(px, 3), round(py, 3)])
+
+    received_at = utc_now()
+    source = str(data.get("source") or "lidar_scan")
+
+    with closing(sqlite3.connect(db_path, timeout=10)) as db:
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS robot_live_obstacles (
+                robot_id TEXT PRIMARY KEY,
+                frame_id TEXT NOT NULL,
+                source TEXT NOT NULL,
+                point_count INTEGER NOT NULL,
+                points_json TEXT NOT NULL,
+                last_scan_at TEXT NOT NULL,
+                received_at TEXT NOT NULL
+            )
+        """)
+        db.execute("""
+            INSERT INTO robot_live_obstacles (
+                robot_id,
+                frame_id,
+                source,
+                point_count,
+                points_json,
+                last_scan_at,
+                received_at
+            )
+            VALUES (?, 'map', ?, ?, ?, ?, ?)
+            ON CONFLICT(robot_id) DO UPDATE SET
+                frame_id = excluded.frame_id,
+                source = excluded.source,
+                point_count = excluded.point_count,
+                points_json = excluded.points_json,
+                last_scan_at = excluded.last_scan_at,
+                received_at = excluded.received_at
+        """, (
+            ROBOT_ID,
+            source,
+            len(cleaned),
+            json.dumps(cleaned, separators=(",", ":")),
+            timestamp,
+            received_at,
+        ))
+        db.commit()
+
+    return {"point_count": len(cleaned), "timestamp": timestamp}
+
+
 def save_message(kind, data, db_path=DB_PATH, map_dir=MAP_DIR):
     if kind == "map":
         return save_live_map(data, map_dir=map_dir)
+    if kind == "obstacles":
+        return save_live_obstacles(data, db_path=db_path)
 
     if data.get("robot_id") != ROBOT_ID:
         raise ValueError("Unexpected robot_id")
@@ -266,6 +359,18 @@ def save_message(kind, data, db_path=DB_PATH, map_dir=MAP_DIR):
                 x, y, yaw, timestamp, tf_age, ROBOT_ID
             ))
 
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS robot_live_obstacles (
+                robot_id TEXT PRIMARY KEY,
+                frame_id TEXT NOT NULL,
+                source TEXT NOT NULL,
+                point_count INTEGER NOT NULL,
+                points_json TEXT NOT NULL,
+                last_scan_at TEXT NOT NULL,
+                received_at TEXT NOT NULL
+            )
+        """)
+
         db.commit()
 
 
@@ -281,20 +386,21 @@ def on_connect(client, userdata, flags, reason_code, properties):
         qos=1
     )
 
-    print("[MQTT] Subscribed robot01 topics (status, heartbeat, pose, map)", flush=True)
+    print("[MQTT] Subscribed robot01 topics (status, heartbeat, pose, map, obstacles)", flush=True)
 
 
 def on_message(client, userdata, message):
     kind = message.topic.rsplit("/", 1)[-1]
 
-    if kind not in ("status", "heartbeat", "pose", "map"):
+    if kind not in ("status", "heartbeat", "pose", "map", "obstacles"):
         return
 
-    max_bytes = (
-        MAX_MAP_PAYLOAD_BYTES
-        if kind == "map"
-        else MAX_TELEMETRY_BYTES
-    )
+    if kind == "map":
+        max_bytes = MAX_MAP_PAYLOAD_BYTES
+    elif kind == "obstacles":
+        max_bytes = MAX_OBSTACLE_PAYLOAD_BYTES
+    else:
+        max_bytes = MAX_TELEMETRY_BYTES
 
     try:
         if len(message.payload) > max_bytes:
@@ -311,6 +417,12 @@ def on_message(client, userdata, message):
             print(
                 f"[RECV] map: {result['width']}x{result['height']} "
                 f"res={result['resolution']} updated={result['updated_at']}",
+                flush=True
+            )
+        elif kind == "obstacles":
+            print(
+                f"[RECV] obstacles: {result['point_count']} pts "
+                f"at {result['timestamp']}",
                 flush=True
             )
         else:
