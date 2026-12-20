@@ -4,12 +4,16 @@ import math
 import os
 import re
 import sqlite3
+import uuid
 
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Literal
 
-from fastapi import APIRouter, HTTPException
+from dotenv import load_dotenv
+from fastapi import APIRouter, HTTPException, Request
+from pydantic import BaseModel, Field
 
 
 router = APIRouter(
@@ -19,6 +23,7 @@ router = APIRouter(
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 DEFAULT_DB_PATH = BASE_DIR / "data" / "robot_live.sqlite3"
+load_dotenv(BASE_DIR / "backend" / ".env")
 
 ROBOT_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 
@@ -31,7 +36,164 @@ ROBOT_POSE_TIMEOUT = int(
 ROBOT_TF_MAX_AGE = float(
     os.getenv("ROBOT_TF_MAX_AGE_SECONDS", "2.0")
 )
+MAX_GOAL_DISTANCE_M = float(
+    os.getenv("MAX_GOAL_DISTANCE_M", "15.0")
+)
 MAX_FUTURE_SKEW = 5.0
+
+
+class EstopInput(BaseModel):
+    action: Literal["STOP", "CLEAR"] = "STOP"
+    reason: str = Field(
+        default="Operator dashboard E-STOP",
+        min_length=1,
+        max_length=200,
+    )
+
+
+class GoalInput(BaseModel):
+    x: float
+    y: float
+    yaw: float = 0.0
+    command_type: Literal[
+        "NAVIGATE_TO_POSE",
+        "NAVIGATE_AND_INSPECT",
+    ] = "NAVIGATE_AND_INSPECT"
+    edge_id: str | None = Field(default=None, max_length=64)
+    ttl_seconds: int = Field(default=120, ge=15, le=600)
+
+
+class InspectInput(BaseModel):
+    edge_id: str | None = Field(default=None, max_length=64)
+
+
+def require_localhost(request: Request) -> None:
+    host = request.client.host if request.client else ""
+    if host not in ("127.0.0.1", "::1"):
+        raise HTTPException(
+            status_code=403,
+            detail="Robot control endpoints are restricted to localhost"
+        )
+
+
+def publish_robot_mqtt(topic: str, payload: dict, qos: int = 1) -> None:
+    import paho.mqtt.publish as publish
+
+    mqtt_host = os.getenv("MQTT_HOST", "127.0.0.1")
+    mqtt_port = int(os.getenv("MQTT_PORT", "1883"))
+    mqtt_user = os.getenv("MQTT_USER")
+    mqtt_password = os.getenv("MQTT_PASSWORD")
+
+    auth = (
+        {"username": mqtt_user, "password": mqtt_password}
+        if mqtt_user
+        else None
+    )
+
+    try:
+        publish.single(
+            topic,
+            payload=json.dumps(payload, separators=(",", ":")),
+            qos=qos,
+            hostname=mqtt_host,
+            port=mqtt_port,
+            auth=auth,
+        )
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Failed to publish MQTT command: {exc}"
+        )
+
+
+def ensure_control_table(db: sqlite3.Connection) -> None:
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS robot_control_state (
+            robot_id TEXT PRIMARY KEY,
+            estop_active INTEGER NOT NULL DEFAULT 0,
+            estop_reason TEXT,
+            estop_updated_at TEXT,
+            last_command_id TEXT,
+            last_command_type TEXT,
+            last_command_status TEXT,
+            last_command_detail TEXT,
+            last_clearance_m REAL,
+            last_edge_state TEXT,
+            last_edge_id TEXT,
+            last_command_at TEXT
+        )
+    """)
+
+
+def record_control_state(
+    robot_id: str,
+    *,
+    estop_active: bool | None = None,
+    estop_reason: str | None = None,
+    command_id: str,
+    command_type: str,
+    command_status: str,
+    command_detail: str,
+    edge_id: str | None = None,
+) -> None:
+    now_iso = datetime.now(timezone.utc).isoformat()
+    db_path = get_db_path()
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+
+    with closing(sqlite3.connect(db_path, timeout=5)) as db:
+        ensure_control_table(db)
+        existing = db.execute(
+            "SELECT estop_active, estop_reason, estop_updated_at "
+            "FROM robot_control_state WHERE robot_id = ?",
+            (robot_id,),
+        ).fetchone()
+
+        cur_estop = existing[0] if existing else 0
+        cur_reason = existing[1] if existing else None
+        cur_estop_at = existing[2] if existing else None
+
+        if estop_active is not None:
+            cur_estop = 1 if estop_active else 0
+            cur_reason = estop_reason
+            cur_estop_at = now_iso
+
+        db.execute("""
+            INSERT INTO robot_control_state (
+                robot_id,
+                estop_active,
+                estop_reason,
+                estop_updated_at,
+                last_command_id,
+                last_command_type,
+                last_command_status,
+                last_command_detail,
+                last_edge_id,
+                last_command_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(robot_id) DO UPDATE SET
+                estop_active = excluded.estop_active,
+                estop_reason = excluded.estop_reason,
+                estop_updated_at = excluded.estop_updated_at,
+                last_command_id = excluded.last_command_id,
+                last_command_type = excluded.last_command_type,
+                last_command_status = excluded.last_command_status,
+                last_command_detail = excluded.last_command_detail,
+                last_edge_id = excluded.last_edge_id,
+                last_command_at = excluded.last_command_at
+        """, (
+            robot_id,
+            cur_estop,
+            cur_reason,
+            cur_estop_at,
+            command_id,
+            command_type,
+            command_status,
+            command_detail,
+            edge_id,
+            now_iso,
+        ))
+        db.commit()
 
 
 def get_db_path() -> Path:
@@ -109,9 +271,42 @@ def compute_obstacles_state(
     }
 
 
+def compute_control_state(ctrl_row: dict | None) -> dict:
+    if ctrl_row is None:
+        return {
+            "estop_active": False,
+            "estop_reason": None,
+            "estop_updated_at": None,
+            "last_command": None,
+        }
+
+    last_cmd = (
+        {
+            "command_id": ctrl_row.get("last_command_id"),
+            "command_type": ctrl_row.get("last_command_type"),
+            "status": ctrl_row.get("last_command_status"),
+            "detail": ctrl_row.get("last_command_detail"),
+            "clearance_m": ctrl_row.get("last_clearance_m"),
+            "edge_state": ctrl_row.get("last_edge_state"),
+            "edge_id": ctrl_row.get("last_edge_id"),
+            "updated_at": ctrl_row.get("last_command_at"),
+        }
+        if ctrl_row.get("last_command_id")
+        else None
+    )
+
+    return {
+        "estop_active": bool(ctrl_row.get("estop_active")),
+        "estop_reason": ctrl_row.get("estop_reason"),
+        "estop_updated_at": ctrl_row.get("estop_updated_at"),
+        "last_command": last_cmd,
+    }
+
+
 def compute_robot_state(
     row: dict,
     obs_row: dict | None = None,
+    ctrl_row: dict | None = None,
     now: datetime | None = None
 ) -> dict:
     current = now or datetime.now(timezone.utc)
@@ -221,6 +416,7 @@ def compute_robot_state(
         ),
         "pose": pose_payload,
         "obstacles": compute_obstacles_state(obs_row, connection_status, current),
+        "control": compute_control_state(ctrl_row),
         "timeouts": {
             "heartbeat_seconds": ROBOT_HEARTBEAT_TIMEOUT,
             "pose_seconds": ROBOT_POSE_TIMEOUT,
@@ -229,7 +425,9 @@ def compute_robot_state(
     }
 
 
-def fetch_robot_rows(robot_id: str | None = None) -> list[tuple[dict, dict | None]]:
+def fetch_robot_rows(
+    robot_id: str | None = None
+) -> list[tuple[dict, dict | None, dict | None]]:
     db_path = get_db_path()
     if not db_path.is_file():
         return []
@@ -250,6 +448,7 @@ def fetch_robot_rows(robot_id: str | None = None) -> list[tuple[dict, dict | Non
                 return []
 
             has_obs = "robot_live_obstacles" in tables
+            has_ctrl = "robot_control_state" in tables
 
             if robot_id is None:
                 rows = db.execute("""
@@ -258,10 +457,17 @@ def fetch_robot_rows(robot_id: str | None = None) -> list[tuple[dict, dict | Non
                     ORDER BY robot_id
                 """).fetchall()
                 obs_by_id = {}
+                ctrl_by_id = {}
                 if has_obs:
                     for o in db.execute("SELECT * FROM robot_live_obstacles").fetchall():
                         obs_by_id[o["robot_id"]] = dict(o)
-                return [(dict(r), obs_by_id.get(r["robot_id"])) for r in rows]
+                if has_ctrl:
+                    for c in db.execute("SELECT * FROM robot_control_state").fetchall():
+                        ctrl_by_id[c["robot_id"]] = dict(c)
+                return [
+                    (dict(r), obs_by_id.get(r["robot_id"]), ctrl_by_id.get(r["robot_id"]))
+                    for r in rows
+                ]
 
             row = db.execute("""
                 SELECT *
@@ -281,7 +487,16 @@ def fetch_robot_rows(robot_id: str | None = None) -> list[tuple[dict, dict | Non
                 """, (robot_id,)).fetchone()
                 obs_row = dict(obs) if obs is not None else None
 
-            return [(dict(row), obs_row)]
+            ctrl_row = None
+            if has_ctrl:
+                ctrl = db.execute("""
+                    SELECT *
+                    FROM robot_control_state
+                    WHERE robot_id = ?
+                """, (robot_id,)).fetchone()
+                ctrl_row = dict(ctrl) if ctrl is not None else None
+
+            return [(dict(row), obs_row, ctrl_row)]
 
     except sqlite3.Error as exc:
         raise HTTPException(
@@ -293,7 +508,10 @@ def fetch_robot_rows(robot_id: str | None = None) -> list[tuple[dict, dict | Non
 @router.get("")
 def list_robots():
     rows = fetch_robot_rows()
-    items = [compute_robot_state(row, obs_row) for row, obs_row in rows]
+    items = [
+        compute_robot_state(row, obs_row, ctrl_row)
+        for row, obs_row, ctrl_row in rows
+    ]
     return {
         "count": len(items),
         "items": items
@@ -316,5 +534,191 @@ def get_robot(robot_id: str):
             detail="Robot not found"
         )
 
-    row, obs_row = rows[0]
-    return compute_robot_state(row, obs_row)
+    row, obs_row, ctrl_row = rows[0]
+    return compute_robot_state(row, obs_row, ctrl_row)
+
+
+@router.post("/{robot_id}/estop")
+def trigger_estop(robot_id: str, body: EstopInput, request: Request):
+    require_localhost(request)
+    if not ROBOT_ID_PATTERN.fullmatch(robot_id):
+        raise HTTPException(status_code=404, detail="Robot not found")
+
+    command_id = f"estop_{uuid.uuid4().hex[:10]}"
+    now_iso = datetime.now(timezone.utc).isoformat()
+    is_stop = body.action == "STOP"
+
+    payload = {
+        "robot_id": robot_id,
+        "command_id": command_id,
+        "action": body.action,
+        "reason": body.reason,
+        "timestamp": now_iso,
+    }
+    publish_robot_mqtt(f"firescout/robot/{robot_id}/estop", payload, qos=1)
+
+    record_control_state(
+        robot_id,
+        estop_active=is_stop,
+        estop_reason=body.reason,
+        command_id=command_id,
+        command_type=f"ESTOP_{body.action}",
+        command_status="ESTOPPED" if is_stop else "CLEARED",
+        command_detail=body.reason,
+    )
+
+    return {
+        "robot_id": robot_id,
+        "command_id": command_id,
+        "action": body.action,
+        "estop_active": is_stop,
+        "timestamp": now_iso,
+    }
+
+
+@router.post("/{robot_id}/goal")
+def send_robot_goal(robot_id: str, body: GoalInput, request: Request):
+    require_localhost(request)
+    state = get_robot(robot_id)
+
+    if not state["is_online"]:
+        raise HTTPException(
+            status_code=409,
+            detail="Safety interlock: robot is not ONLINE"
+        )
+
+    if not state["pose_fresh"] or state["pose"] is None:
+        raise HTTPException(
+            status_code=409,
+            detail=f"Safety interlock: robot pose is not fresh ({state['pose_reason']})"
+        )
+
+    if state["control"]["estop_active"]:
+        raise HTTPException(
+            status_code=409,
+            detail="Safety interlock: E-STOP is active. Clear E-STOP first."
+        )
+
+    if not all(math.isfinite(v) for v in (body.x, body.y, body.yaw)):
+        raise HTTPException(status_code=422, detail="Goal coordinates must be finite")
+
+    dist = math.hypot(
+        body.x - state["pose"]["x"],
+        body.y - state["pose"]["y"],
+    )
+    if dist > MAX_GOAL_DISTANCE_M:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Safety interlock: goal distance {dist:.2f}m exceeds {MAX_GOAL_DISTANCE_M:.1f}m limit"
+        )
+
+    command_id = f"cmd_{uuid.uuid4().hex[:12]}"
+    now = datetime.now(timezone.utc)
+    expires_at = (now + timedelta(seconds=body.ttl_seconds)).isoformat()
+
+    payload = {
+        "robot_id": robot_id,
+        "command_id": command_id,
+        "command_type": body.command_type,
+        "frame_id": "map",
+        "target_pose": {
+            "x": round(body.x, 4),
+            "y": round(body.y, 4),
+            "yaw": round(body.yaw, 4),
+        },
+        "edge_id": body.edge_id,
+        "expires_at": expires_at,
+        "timestamp": now.isoformat(),
+    }
+    publish_robot_mqtt(f"firescout/robot/{robot_id}/command", payload, qos=1)
+
+    record_control_state(
+        robot_id,
+        command_id=command_id,
+        command_type=body.command_type,
+        command_status="DISPATCHED",
+        command_detail=f"Goal ({body.x:.2f}, {body.y:.2f}, yaw={body.yaw:.2f}) sent to Nav2",
+        edge_id=body.edge_id,
+    )
+
+    return {
+        "robot_id": robot_id,
+        "command_id": command_id,
+        "command_type": body.command_type,
+        "target_pose": payload["target_pose"],
+        "distance_m": round(dist, 3),
+        "expires_at": expires_at,
+        "status": "DISPATCHED",
+    }
+
+
+@router.post("/{robot_id}/inspect")
+def inspect_robot_here(robot_id: str, body: InspectInput, request: Request):
+    require_localhost(request)
+    state = get_robot(robot_id)
+
+    if not state["is_online"]:
+        raise HTTPException(
+            status_code=409,
+            detail="Robot is not ONLINE"
+        )
+
+    command_id = f"ins_{uuid.uuid4().hex[:12]}"
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    payload = {
+        "robot_id": robot_id,
+        "command_id": command_id,
+        "command_type": "INSPECT_HERE",
+        "edge_id": body.edge_id,
+        "timestamp": now_iso,
+    }
+    publish_robot_mqtt(f"firescout/robot/{robot_id}/command", payload, qos=1)
+
+    record_control_state(
+        robot_id,
+        command_id=command_id,
+        command_type="INSPECT_HERE",
+        command_status="DISPATCHED",
+        command_detail="Stationary LiDAR clearance inspection requested",
+        edge_id=body.edge_id,
+    )
+
+    return {
+        "robot_id": robot_id,
+        "command_id": command_id,
+        "command_type": "INSPECT_HERE",
+        "status": "DISPATCHED",
+    }
+
+
+@router.post("/{robot_id}/cancel")
+def cancel_robot_goal(robot_id: str, request: Request):
+    require_localhost(request)
+    if not ROBOT_ID_PATTERN.fullmatch(robot_id):
+        raise HTTPException(status_code=404, detail="Robot not found")
+
+    command_id = f"can_{uuid.uuid4().hex[:12]}"
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    payload = {
+        "robot_id": robot_id,
+        "command_id": command_id,
+        "command_type": "CANCEL",
+        "timestamp": now_iso,
+    }
+    publish_robot_mqtt(f"firescout/robot/{robot_id}/command", payload, qos=1)
+
+    record_control_state(
+        robot_id,
+        command_id=command_id,
+        command_type="CANCEL",
+        command_status="DISPATCHED",
+        command_detail="Goal cancellation sent to robot",
+    )
+
+    return {
+        "robot_id": robot_id,
+        "command_id": command_id,
+        "status": "DISPATCHED",
+    }

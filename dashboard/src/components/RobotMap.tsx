@@ -1,5 +1,5 @@
 
-import { useEffect, useState } from 'react'
+import { useEffect, useState, type MouseEvent } from 'react'
 import './RobotMap.css'
 
 type NodeInfo = {
@@ -47,6 +47,24 @@ type RobotObstacles = {
     points: [number, number][]
 }
 
+type RobotCommandSummary = {
+    command_id: string | null
+    command_type: string | null
+    status: string | null
+    detail: string | null
+    clearance_m: number | null
+    edge_state: string | null
+    edge_id: string | null
+    updated_at: string | null
+}
+
+type RobotControlState = {
+    estop_active: boolean
+    estop_reason: string | null
+    estop_updated_at: string | null
+    last_command: RobotCommandSummary | null
+}
+
 type RobotLiveState = {
     robot_id: string
     connection_status: 'ONLINE' | 'OFFLINE' | 'UNKNOWN'
@@ -66,6 +84,7 @@ type RobotLiveState = {
     tf_age_seconds: number | null
     pose: RobotPose | null
     obstacles?: RobotObstacles
+    control?: RobotControlState
 }
 
 type Props = {
@@ -93,6 +112,26 @@ function worldToPixel(
     return {
         x: localX / resolution,
         y: height - localY / resolution
+    }
+}
+
+function pixelToWorld(
+    px: number,
+    py: number,
+    origin: [number, number, number],
+    resolution: number,
+    height: number
+) {
+    const localX = px * resolution
+    const localY = (height - py) * resolution
+    const yaw = origin[2]
+
+    const c = Math.cos(yaw)
+    const s = Math.sin(yaw)
+
+    return {
+        x: origin[0] + c * localX - s * localY,
+        y: origin[1] + s * localX + c * localY
     }
 }
 
@@ -164,6 +203,16 @@ export default function RobotMap({
     const [robotLoading, setRobotLoading] = useState(true)
     const [robotError, setRobotError] = useState('')
     const [showObstacles, setShowObstacles] = useState(true)
+
+    const [pickGoalMode, setPickGoalMode] = useState(false)
+    const [goalTarget, setGoalTarget] = useState<{
+        x: number
+        y: number
+        yawDeg: number
+    } | null>(null)
+    const [controlBusy, setControlBusy] = useState(false)
+    const [controlMessage, setControlMessage] = useState('')
+    const [controlError, setControlError] = useState('')
 
     useEffect(() => {
         let active = true
@@ -395,6 +444,83 @@ export default function RobotMap({
         ? (robot.pose.yaw * 180) / Math.PI
         : null
 
+    const estopActive = Boolean(robot?.control?.estop_active)
+    const canDispatchGoal = Boolean(
+        !controlBusy &&
+        robot?.is_online &&
+        robot?.pose_fresh &&
+        !estopActive &&
+        goalTarget
+    )
+
+    const goalPixel =
+        map?.available && goalTarget
+            ? worldToPixel(
+                goalTarget.x,
+                goalTarget.y,
+                map.origin,
+                map.resolution,
+                map.height
+            )
+            : null
+
+    async function postRobotControl(path: string, payload?: unknown) {
+        if (controlBusy) return
+        setControlBusy(true)
+        setControlError('')
+        setControlMessage('')
+
+        try {
+            const response = await fetch(
+                `/api/robots/${encodeURIComponent(robotId)}/${path}`,
+                {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(payload ?? {}),
+                    cache: 'no-store'
+                }
+            )
+            const data = await response.json().catch(() => null)
+            if (!response.ok) {
+                const detail =
+                    data && typeof data === 'object' && 'detail' in data
+                        ? String(data.detail)
+                        : `HTTP ${response.status}`
+                throw new Error(detail)
+            }
+            setControlMessage(
+                `${path.toUpperCase()} sent (${data?.status ?? data?.action ?? 'OK'})`
+            )
+        } catch (err) {
+            setControlError(String(err))
+        } finally {
+            setControlBusy(false)
+        }
+    }
+
+    function handleMapClick(event: MouseEvent<SVGSVGElement>) {
+        if (!pickGoalMode || !map?.available) return
+        const rect = event.currentTarget.getBoundingClientRect()
+        if (rect.width <= 0 || rect.height <= 0) return
+
+        const px = ((event.clientX - rect.left) / rect.width) * map.width
+        const py = ((event.clientY - rect.top) / rect.height) * map.height
+        const world = pixelToWorld(
+            px,
+            py,
+            map.origin,
+            map.resolution,
+            map.height
+        )
+
+        setGoalTarget((prev) => ({
+            x: Number(world.x.toFixed(3)),
+            y: Number(world.y.toFixed(3)),
+            yawDeg: prev?.yawDeg ?? 0
+        }))
+        setPickGoalMode(false)
+    }
+
     return (
         <section className="card fs-map-panel">
             <div className="fs-map-header">
@@ -520,6 +646,162 @@ export default function RobotMap({
                         </div>
                     </div>
                 )}
+
+                {/* CP10: OPERATOR SAFETY & CONTROL BAR */}
+                <div className="fs-robot-controls">
+                    <div className="fs-robot-controls-row">
+                        <button
+                            type="button"
+                            className="fs-btn-estop"
+                            disabled={controlBusy}
+                            onClick={() =>
+                                void postRobotControl('estop', {
+                                    action: 'STOP',
+                                    reason: 'Operator dashboard E-STOP'
+                                })
+                            }
+                        >
+                            E-STOP
+                        </button>
+
+                        {estopActive && (
+                            <button
+                                type="button"
+                                className="fs-btn-clear-estop"
+                                disabled={controlBusy}
+                                onClick={() =>
+                                    void postRobotControl('estop', {
+                                        action: 'CLEAR',
+                                        reason: 'Cleared by operator'
+                                    })
+                                }
+                            >
+                                Clear E-STOP
+                            </button>
+                        )}
+
+                        <button
+                            type="button"
+                            className="fs-btn-ctrl"
+                            disabled={controlBusy || !robot?.is_online}
+                            onClick={() => void postRobotControl('inspect', {})}
+                        >
+                            Inspect Here (LiDAR)
+                        </button>
+
+                        <button
+                            type="button"
+                            className={`fs-btn-ctrl ${pickGoalMode ? 'active' : ''}`}
+                            disabled={!map?.available}
+                            onClick={() => setPickGoalMode((v) => !v)}
+                        >
+                            {pickGoalMode
+                                ? 'Click on Map...'
+                                : 'Pick Nav2 Goal'}
+                        </button>
+
+                        <button
+                            type="button"
+                            className="fs-btn-ctrl primary"
+                            disabled={!canDispatchGoal}
+                            onClick={() => {
+                                if (!goalTarget) return
+                                void postRobotControl('goal', {
+                                    x: goalTarget.x,
+                                    y: goalTarget.y,
+                                    yaw: (goalTarget.yawDeg * Math.PI) / 180,
+                                    command_type: 'NAVIGATE_AND_INSPECT'
+                                })
+                            }}
+                        >
+                            Send Nav2 Goal
+                        </button>
+
+                        <button
+                            type="button"
+                            className="fs-btn-ctrl"
+                            disabled={controlBusy || !robot?.is_online}
+                            onClick={() => void postRobotControl('cancel')}
+                        >
+                            Cancel Goal
+                        </button>
+                    </div>
+
+                    {estopActive && (
+                        <div className="fs-estop-banner">
+                            E-STOP ACTIVE — Robot movement is locked (
+                            {robot?.control?.estop_reason ?? 'Operator E-STOP'})
+                        </div>
+                    )}
+
+                    {goalTarget && (
+                        <div className="fs-goal-preview">
+                            <span>
+                                Selected Goal:{' '}
+                                <strong>
+                                    x={goalTarget.x.toFixed(2)}m, y=
+                                    {goalTarget.y.toFixed(2)}m
+                                </strong>
+                            </span>
+                            <label>
+                                Yaw (°):
+                                <input
+                                    type="number"
+                                    min={-180}
+                                    max={180}
+                                    step={15}
+                                    value={goalTarget.yawDeg}
+                                    onChange={(e) =>
+                                        setGoalTarget((prev) =>
+                                            prev
+                                                ? {
+                                                    ...prev,
+                                                    yawDeg: Number(e.target.value) || 0
+                                                }
+                                                : null
+                                        )
+                                    }
+                                />
+                            </label>
+                            <button
+                                type="button"
+                                className="fs-btn-ctrl"
+                                onClick={() => setGoalTarget(null)}
+                            >
+                                Clear Pin
+                            </button>
+                        </div>
+                    )}
+
+                    {robot?.control?.last_command && (
+                        <div className="fs-last-cmd">
+                            <span>
+                                Last Command:{' '}
+                                <strong>
+                                    {robot.control.last_command.status}
+                                </strong>
+                            </span>
+                            <span>
+                                {robot.control.last_command.detail}
+                            </span>
+                            {robot.control.last_command.clearance_m != null && (
+                                <span className="fs-robot-badge pose-fresh">
+                                    Clearance:{' '}
+                                    {robot.control.last_command.clearance_m.toFixed(2)}m (
+                                    {robot.control.last_command.edge_state ?? 'UNKNOWN'})
+                                </span>
+                            )}
+                        </div>
+                    )}
+
+                    {controlMessage && (
+                        <p className="muted fs-ctrl-msg">{controlMessage}</p>
+                    )}
+
+                    {controlError && (
+                        <div className="error">{controlError}</div>
+                    )}
+                </div>
             </div>
 
             {error && (
@@ -613,6 +895,8 @@ export default function RobotMap({
                                 viewBox={`0 0 ${map.width} ${map.height}`}
                                 role="img"
                                 aria-label="FIRE SCOUT occupancy map"
+                                className={pickGoalMode ? 'fs-map-picking' : undefined}
+                                onClick={handleMapClick}
                             >
                                 <image
                                     href={`${map.image_url}?v=${encodeURIComponent(map.updated_at)}`}
@@ -666,6 +950,49 @@ export default function RobotMap({
                                         </text>
                                     </g>
                                 ))}
+
+                                {/* SELECTED NAV2 GOAL PIN */}
+                                {goalPixel && goalTarget && (
+                                    <g
+                                        transform={`translate(${goalPixel.x}, ${goalPixel.y})`}
+                                    >
+                                        <circle
+                                            cx={0}
+                                            cy={0}
+                                            r={markerRadius * 1.6}
+                                            fill="rgba(56, 189, 248, 0.25)"
+                                            stroke="#38bdf8"
+                                            strokeWidth={markerRadius * 0.35}
+                                        />
+                                        <g
+                                            transform={`rotate(${worldYawToSvgDeg(
+                                                (goalTarget.yawDeg * Math.PI) / 180,
+                                                map.origin[2]
+                                            )})`}
+                                        >
+                                            <line
+                                                x1={0}
+                                                y1={0}
+                                                x2={markerRadius * 2.4}
+                                                y2={0}
+                                                stroke="#38bdf8"
+                                                strokeWidth={markerRadius * 0.35}
+                                                strokeLinecap="round"
+                                            />
+                                        </g>
+                                        <text
+                                            x={markerRadius * 2}
+                                            y={markerRadius * 0.5}
+                                            fill="#38bdf8"
+                                            fontSize={markerRadius * 1.9}
+                                            stroke="#0b1220"
+                                            strokeWidth="2"
+                                            paintOrder="stroke"
+                                        >
+                                            GOAL
+                                        </text>
+                                    </g>
+                                )}
 
                                 {/* CP8-C: REAL ROBOT LIVE / STALE POSE MARKER */}
                                 {showRealRobotMarker && robot && robotAlignment && (

@@ -95,6 +95,23 @@ def init_db(db_path=DB_PATH):
             )
         """)
 
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS robot_control_state (
+                robot_id TEXT PRIMARY KEY,
+                estop_active INTEGER NOT NULL DEFAULT 0,
+                estop_reason TEXT,
+                estop_updated_at TEXT,
+                last_command_id TEXT,
+                last_command_type TEXT,
+                last_command_status TEXT,
+                last_command_detail TEXT,
+                last_clearance_m REAL,
+                last_edge_state TEXT,
+                last_edge_id TEXT,
+                last_command_at TEXT
+            )
+        """)
+
         db.commit()
 
 
@@ -273,11 +290,125 @@ def save_live_obstacles(data, db_path=DB_PATH):
     return {"point_count": len(cleaned), "timestamp": timestamp}
 
 
+def save_command_ack(data, db_path=DB_PATH):
+    if data.get("robot_id") != ROBOT_ID:
+        raise ValueError("Unexpected robot_id")
+
+    command_id = str(data.get("command_id") or "").strip()
+    status = str(data.get("status") or "").strip().upper()
+    if not command_id or status not in (
+        "ACCEPTED",
+        "REJECTED",
+        "SUCCEEDED",
+        "FAILED",
+        "CANCELED",
+        "ESTOPPED",
+        "CLEARED",
+    ):
+        raise ValueError("Invalid command_ack fields")
+
+    timestamp = validate_timestamp(data.get("timestamp"), 15)
+    detail = str(data.get("detail") or "")[:300]
+    estop_active = 1 if data.get("estop_active") is True else 0
+
+    clearance_m = data.get("clearance_m")
+    if clearance_m is not None:
+        clearance_m = float(clearance_m)
+        if not math.isfinite(clearance_m) or not (0.0 <= clearance_m <= 20.0):
+            raise ValueError("Invalid clearance_m")
+
+    edge_state = data.get("edge_state")
+    if edge_state is not None and edge_state not in (
+        "OPEN", "RESTRICTED", "BLOCKED", "UNKNOWN"
+    ):
+        raise ValueError("Invalid edge_state")
+
+    edge_id = data.get("edge_id")
+    if edge_id is not None:
+        edge_id = str(edge_id)[:64]
+
+    with closing(sqlite3.connect(db_path, timeout=10)) as db:
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS robot_control_state (
+                robot_id TEXT PRIMARY KEY,
+                estop_active INTEGER NOT NULL DEFAULT 0,
+                estop_reason TEXT,
+                estop_updated_at TEXT,
+                last_command_id TEXT,
+                last_command_type TEXT,
+                last_command_status TEXT,
+                last_command_detail TEXT,
+                last_clearance_m REAL,
+                last_edge_state TEXT,
+                last_edge_id TEXT,
+                last_command_at TEXT
+            )
+        """)
+        db.execute("""
+            INSERT INTO robot_control_state (
+                robot_id,
+                estop_active,
+                estop_reason,
+                estop_updated_at,
+                last_command_id,
+                last_command_status,
+                last_command_detail,
+                last_clearance_m,
+                last_edge_state,
+                last_edge_id,
+                last_command_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(robot_id) DO UPDATE SET
+                estop_active = excluded.estop_active,
+                estop_reason = CASE
+                    WHEN excluded.last_command_status IN ('ESTOPPED', 'CLEARED')
+                    THEN excluded.estop_reason
+                    ELSE robot_control_state.estop_reason
+                END,
+                estop_updated_at = CASE
+                    WHEN excluded.last_command_status IN ('ESTOPPED', 'CLEARED')
+                    THEN excluded.estop_updated_at
+                    ELSE robot_control_state.estop_updated_at
+                END,
+                last_command_id = excluded.last_command_id,
+                last_command_status = excluded.last_command_status,
+                last_command_detail = excluded.last_command_detail,
+                last_clearance_m = excluded.last_clearance_m,
+                last_edge_state = excluded.last_edge_state,
+                last_edge_id = excluded.last_edge_id,
+                last_command_at = excluded.last_command_at
+        """, (
+            ROBOT_ID,
+            estop_active,
+            detail if status in ("ESTOPPED", "CLEARED") else None,
+            timestamp if status in ("ESTOPPED", "CLEARED") else None,
+            command_id,
+            status,
+            detail,
+            clearance_m,
+            edge_state,
+            edge_id,
+            timestamp,
+        ))
+        db.commit()
+
+    return {
+        "command_id": command_id,
+        "status": status,
+        "estop_active": bool(estop_active),
+        "clearance_m": clearance_m,
+        "edge_state": edge_state,
+    }
+
+
 def save_message(kind, data, db_path=DB_PATH, map_dir=MAP_DIR):
     if kind == "map":
         return save_live_map(data, map_dir=map_dir)
     if kind == "obstacles":
         return save_live_obstacles(data, db_path=db_path)
+    if kind == "command_ack":
+        return save_command_ack(data, db_path=db_path)
 
     if data.get("robot_id") != ROBOT_ID:
         raise ValueError("Unexpected robot_id")
@@ -371,6 +502,23 @@ def save_message(kind, data, db_path=DB_PATH, map_dir=MAP_DIR):
             )
         """)
 
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS robot_control_state (
+                robot_id TEXT PRIMARY KEY,
+                estop_active INTEGER NOT NULL DEFAULT 0,
+                estop_reason TEXT,
+                estop_updated_at TEXT,
+                last_command_id TEXT,
+                last_command_type TEXT,
+                last_command_status TEXT,
+                last_command_detail TEXT,
+                last_clearance_m REAL,
+                last_edge_state TEXT,
+                last_edge_id TEXT,
+                last_command_at TEXT
+            )
+        """)
+
         db.commit()
 
 
@@ -386,13 +534,13 @@ def on_connect(client, userdata, flags, reason_code, properties):
         qos=1
     )
 
-    print("[MQTT] Subscribed robot01 topics (status, heartbeat, pose, map, obstacles)", flush=True)
+    print("[MQTT] Subscribed robot01 topics (status, heartbeat, pose, map, obstacles, command_ack)", flush=True)
 
 
 def on_message(client, userdata, message):
     kind = message.topic.rsplit("/", 1)[-1]
 
-    if kind not in ("status", "heartbeat", "pose", "map", "obstacles"):
+    if kind not in ("status", "heartbeat", "pose", "map", "obstacles", "command_ack"):
         return
 
     if kind == "map":
