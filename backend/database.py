@@ -69,3 +69,12 @@ def fetch_one(query, params=None):
         row = result.mappings().first()
 
         return dict(row) if row else None
+
+
+def execute_write(query, params=None):
+    with engine.begin() as conn:
+        result = conn.execute(
+            text(query),
+            params or {}
+        )
+        return result.rowcount

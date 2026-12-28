@@ -135,8 +135,10 @@ def evidence_states(spatial):
     return states
 
 
-def decide_route(spatial, states):
+def decide_route(spatial, states, danger_edge_ids=None):
     """Calculate an admissible path on the demo graph."""
+
+    blocked_by_danger = set(danger_edge_ids or ())
 
     nodes = {
         node["id"]: node
@@ -149,6 +151,10 @@ def decide_route(spatial, states):
     }
 
     for edge in spatial["graph"]["edges"]:
+        # Slide 7 policy: OPEN edge may be admitted UNLESS its zone is in DANGER.
+        if edge["id"] in blocked_by_danger:
+            continue
+
         state = states.get(edge["id"], "UNKNOWN")
 
         # Never route through unknown or blocked edges.

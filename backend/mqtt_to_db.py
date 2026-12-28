@@ -45,6 +45,38 @@ def now_utc():
     )
 
 
+def parse_mq2_fields(data):
+    """Accept mq2_voltage (V, new firmware), mq2_raw (0-4095, legacy), or both."""
+    has_voltage = "mq2_voltage" in data and data["mq2_voltage"] is not None
+    has_raw = "mq2_raw" in data and data["mq2_raw"] is not None
+
+    if not has_voltage and not has_raw:
+        raise ValueError("Telemetry must include mq2_voltage or mq2_raw")
+
+    if has_voltage:
+        v_raw = data["mq2_voltage"]
+        if isinstance(v_raw, bool):
+            raise ValueError("Invalid MQ2 voltage type")
+        mq2_voltage = float(v_raw)
+        if not (math.isfinite(mq2_voltage) and 0.0 <= mq2_voltage <= 3.6):
+            raise ValueError("Invalid MQ2 voltage range")
+        mq2_voltage = round(mq2_voltage, 4)
+    else:
+        mq2_voltage = None
+
+    if has_raw:
+        raw = data["mq2_raw"]
+        if type(raw) is not int or not (0 <= raw <= 4095):
+            raise ValueError("Invalid MQ2 raw value")
+    else:
+        raw = max(0, min(4095, int(round((mq2_voltage / 3.3) * 4095))))
+
+    if mq2_voltage is None:
+        mq2_voltage = round((raw / 4095.0) * 3.3, 4)
+
+    return raw, mq2_voltage
+
+
 def main():
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
@@ -58,7 +90,8 @@ def main():
             node_id TEXT NOT NULL,
             temperature_c REAL NOT NULL,
             humidity_pct REAL NOT NULL,
-            mq2_raw INTEGER NOT NULL
+            mq2_raw INTEGER NOT NULL,
+            mq2_voltage REAL
         );
 
         CREATE INDEX IF NOT EXISTS idx_sensor_node_time
@@ -76,6 +109,14 @@ def main():
             map_frame TEXT NOT NULL DEFAULT 'map'
         );
     """)
+
+    existing_cols = {
+        row[1]
+        for row in db.execute("PRAGMA table_info(sensor_readings)")
+    }
+    if "mq2_voltage" not in existing_cols:
+        db.execute("ALTER TABLE sensor_readings ADD COLUMN mq2_voltage REAL")
+        db.commit()
 
     init_event_tables(db)
 
@@ -161,17 +202,13 @@ def main():
 
                 temp = float(data["temperature"])
                 hum = float(data["humidity"])
-                raw = data["mq2_raw"]
-
-                if type(raw) is not int:
-                    raise ValueError("Invalid MQ2 type")
+                raw, mq2_voltage = parse_mq2_fields(data)
 
                 if not (
                     math.isfinite(temp)
                     and -40 <= temp <= 125
                     and math.isfinite(hum)
                     and 0 <= hum <= 100
-                    and 0 <= raw <= 4095
                 ):
                     raise ValueError("Invalid sensor values")
 
@@ -212,10 +249,11 @@ def main():
                             temperature_c,
                             humidity_pct,
                             mq2_raw,
+                            mq2_voltage,
                             boot_id,
                             seq
                         )
-                        VALUES (?, ?, ?, ?, ?, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(node_id, boot_id, seq)
                         WHERE boot_id IS NOT NULL
                         AND seq IS NOT NULL
@@ -223,9 +261,10 @@ def main():
                     """, (
                         timestamp,
                         node_id,
-                        data["temperature"],
-                        data["humidity"],
-                        data["mq2_raw"],
+                        temp,
+                        hum,
+                        raw,
+                        mq2_voltage,
                         boot_id,
                         seq
                     ))
@@ -266,7 +305,7 @@ def main():
                     f"[SAVED] {node_id} | "
                     f"Temp: {temp:.2f} C | "
                     f"Hum: {hum:.2f}% | "
-                    f"MQ2: {raw}"
+                    f"MQ2: {mq2_voltage:.3f} V (raw {raw})"
                 )
 
             elif message_type == "status":

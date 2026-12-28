@@ -12,6 +12,8 @@ from typing import Literal
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
+from ..auth import require_operator
+
 from .spatial import get_current_spatial_model
 
 
@@ -59,13 +61,7 @@ def require_demo_write(request: Request):
             detail="Demo writes are disabled"
         )
 
-    host = request.client.host if request.client else ""
-
-    if host not in ("127.0.0.1", "::1"):
-        raise HTTPException(
-            status_code=403,
-            detail="Demo writes are restricted to localhost"
-        )
+    require_operator(request)
 
 
 @contextmanager

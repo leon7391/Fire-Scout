@@ -22,17 +22,16 @@ slam_toolbox:
     ceres_dogleg_type: TRADITIONAL_DOGLEG
     ceres_loss_function: None
 
-    # Frames & Topics (match your robot TF tree)
+    # Frames & Topics (match your robot TF tree: map -> odom -> laser)
     odom_frame: odom
     map_frame: map
-    base_frame: base_link
+    base_frame: laser
     scan_topic: /scan
     use_map_saver: true
     mode: lifelong
 
-    # Serialized posegraph to load at startup (edit path on Raspberry Pi)
-    # Comment out map_file_name & map_start_pose if starting a brand-new lifelong session.
-    map_file_name: /home/pi/firescout_graph
+    # Serialized posegraph to load at startup (without extension)
+    map_file_name: /home/firescout/maps/lifelong/latest
     map_start_pose: [0.0, 0.0, 0.0]
 
     # Lifelong SLAM tuning

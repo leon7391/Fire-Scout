@@ -1,4 +1,3 @@
-
 #include <Arduino.h>
 #include <Wire.h>
 #include <WiFi.h>
@@ -35,30 +34,36 @@ char bootId[16] = {0};
 
 bool sht31Ready = false;
 
-// ADC average function
+// ADC average voltage function
 const uint8_t MQ2_ADC_SAMPLES = 5;
 
-int readMQ2Average();
+float readMQ2Voltage();
 
-int readMQ2Average() {
-    uint32_t sum = 0;
+float readMQ2Voltage()
+{
+  uint32_t sumMv = 0;
 
-    for (uint8_t i = 0; i < MQ2_ADC_SAMPLES; i++) {
-        sum += analogRead(MQ2_PIN);
-        delay(2);
-    }
+  for (uint8_t i = 0; i < MQ2_ADC_SAMPLES; i++)
+  {
+    sumMv += analogReadMilliVolts(MQ2_PIN);
+    delay(2);
+  }
 
-    return static_cast<int>(sum / MQ2_ADC_SAMPLES);
+  return (static_cast<float>(sumMv) / MQ2_ADC_SAMPLES) / 1000.0f;
 }
+
 // WIFI CONNECTION
-void maintainWiFi() {
-  if (WiFi.status() == WL_CONNECTED) {
+void maintainWiFi()
+{
+  if (WiFi.status() == WL_CONNECTED)
+  {
     return;
   }
 
   unsigned long now = millis();
 
-  if (now - lastWiFiTry >= WIFI_RETRY_INTERVAL) {
+  if (now - lastWiFiTry >= WIFI_RETRY_INTERVAL)
+  {
     lastWiFiTry = now;
 
     Serial.println("[WIFI] Reconnecting...");
@@ -67,19 +72,24 @@ void maintainWiFi() {
     WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   }
 }
+
 // MQTT CONNECTION
-void maintainMQTT() {
-  if (WiFi.status() != WL_CONNECTED) {
+void maintainMQTT()
+{
+  if (WiFi.status() != WL_CONNECTED)
+  {
     return;
   }
 
-  if (mqtt.connected()) {
+  if (mqtt.connected())
+  {
     return;
   }
 
   unsigned long now = millis();
 
-  if (now - lastMQTTTry < MQTT_RETRY_INTERVAL) {
+  if (now - lastMQTTTry < MQTT_RETRY_INTERVAL)
+  {
     return;
   }
 
@@ -89,63 +99,79 @@ void maintainMQTT() {
 
   bool connected = false;
 
-  if (strlen(MQTT_USER) > 0) {
+  if (strlen(MQTT_USER) > 0)
+  {
     connected = mqtt.connect(
-      MQTT_CLIENT_ID,
-      MQTT_USER,
-      MQTT_PASSWORD
-    );
-  } else {
+        MQTT_CLIENT_ID,
+        MQTT_USER,
+        MQTT_PASSWORD);
+  }
+  else
+  {
     connected = mqtt.connect(MQTT_CLIENT_ID);
   }
 
-  if (connected) {
+  if (connected)
+  {
     Serial.println("[MQTT] Connected!");
 
     bool published = mqtt.publish(
-      MQTT_STATUS_TOPIC,
-      "online",
-      true,
-      1
-    );
+        MQTT_STATUS_TOPIC,
+        "online",
+        true,
+        1);
 
-    if (published) {
+    if (published)
+    {
       Serial.println("[STATUS] ONLINE published");
-    } else {
+    }
+    else
+    {
       Serial.println("[STATUS] Publish failed");
     }
-  } else {
+  }
+  else
+  {
     Serial.printf(
-      "[MQTT] Connection failed: %d\n",
-      (int)mqtt.lastError()
-    );
+        "[MQTT] Connection failed: %d\n",
+        (int)mqtt.lastError());
   }
 }
+
 // SHT31 SENSOR HEALTH
-void maintainSHT31() {
-  if (sht31Ready) {
+void maintainSHT31()
+{
+  if (sht31Ready)
+  {
     return;
   }
 
   unsigned long now = millis();
 
-  if (now - lastSensorTry >= SENSOR_RETRY_INTERVAL) {
+  if (now - lastSensorTry >= SENSOR_RETRY_INTERVAL)
+  {
     lastSensorTry = now;
 
     Serial.println("[SHT31] Initializing...");
 
     sht31Ready = sht31.begin(SHT31_ADDRESS);
 
-    if (sht31Ready) {
+    if (sht31Ready)
+    {
       Serial.println("[SHT31] Sensor ready");
-    } else {
+    }
+    else
+    {
       Serial.println("[SHT31] Sensor unavailable");
     }
   }
 }
+
 // READ AND PUBLISH TELEMETRY
-void publishTelemetry() {
-  if (!sht31Ready) {
+void publishTelemetry()
+{
+  if (!sht31Ready)
+  {
     Serial.println("[SENSOR] SHT31 unavailable");
     return;
   }
@@ -153,16 +179,16 @@ void publishTelemetry() {
   float temperature = sht31.readTemperature();
   float humidity = sht31.readHumidity();
 
-  int mq2Raw = readMQ2Average();
+  float mq2Voltage = readMQ2Voltage();
 
   if (
-    !isfinite(temperature) ||
-    !isfinite(humidity) ||
-    temperature < -40.0f ||
-    temperature > 125.0f ||
-    humidity < 0.0f ||
-    humidity > 100.0f
-  ) {
+      !isfinite(temperature) ||
+      !isfinite(humidity) ||
+      temperature < -40.0f ||
+      temperature > 125.0f ||
+      humidity < 0.0f ||
+      humidity > 100.0f)
+  {
     sht31Ready = false;
 
     Serial.println("[SENSOR] Invalid SHT31 reading");
@@ -174,9 +200,9 @@ void publishTelemetry() {
   char payload[320];
 
   int written = snprintf(
-    payload,
-    sizeof(payload),
-    "{"
+      payload,
+      sizeof(payload),
+      "{"
       "\"node_id\":\"%s\","
       "\"schema_version\":2,"
       "\"boot_id\":\"%s\","
@@ -184,98 +210,105 @@ void publishTelemetry() {
       "\"uptime_ms\":%lu,"
       "\"temperature\":%.2f,"
       "\"humidity\":%.2f,"
-      "\"mq2_raw\":%d,"
+      "\"mq2_voltage\":%.3f,"
       "\"sensor_status\":\"OK\""
-    "}",
-    NODE_ID,
-    bootId,
-    (unsigned long)telemetrySequence,
-    (unsigned long)millis(),
-    temperature,
-    humidity,
-    mq2Raw
-  );
+      "}",
+      NODE_ID,
+      bootId,
+      (unsigned long)telemetrySequence,
+      (unsigned long)millis(),
+      temperature,
+      humidity,
+      mq2Voltage);
 
   if (written < 0 ||
-      written >= (int)sizeof(payload)) {
+      written >= (int)sizeof(payload))
+  {
     Serial.println("[MQTT] Telemetry payload too large");
     return;
   }
 
   Serial.printf(
-    "[SENSOR] Temp: %.2f C | Hum: %.2f %% | MQ2: %d\n",
-    temperature,
-    humidity,
-    mq2Raw
-  );
+      "[SENSOR] Temp: %.2f C | Hum: %.2f %% | MQ2: %.3f V\n",
+      temperature,
+      humidity,
+      mq2Voltage);
 
-  if (!mqtt.connected()) {
+  if (!mqtt.connected())
+  {
     Serial.println("[MQTT] Telemetry skipped: offline");
     return;
   }
 
   bool published = mqtt.publish(
-    MQTT_TELEMETRY_TOPIC,
-    payload,
-    false,
-    0
-  );
+      MQTT_TELEMETRY_TOPIC,
+      payload,
+      false,
+      0);
 
-  if (published) {
+  if (published)
+  {
     Serial.printf(
-      "[TELEMETRY] Published seq=%lu\n",
-      (unsigned long)telemetrySequence
-    );
-  } else {
+        "[TELEMETRY] Published seq=%lu\n",
+        (unsigned long)telemetrySequence);
+  }
+  else
+  {
     Serial.println("[TELEMETRY] Publish failed");
   }
 }
+
 // HEARTBEAT
-void publishHeartbeat() {
-  if (!mqtt.connected()) {
+void publishHeartbeat()
+{
+  if (!mqtt.connected())
+  {
     return;
   }
 
   char payload[256];
 
   int written = snprintf(
-    payload,
-    sizeof(payload),
-    "{"
+      payload,
+      sizeof(payload),
+      "{"
       "\"node_id\":\"%s\","
       "\"uptime_ms\":%lu,"
       "\"wifi_rssi\":%ld,"
       "\"sht31_ok\":%s,"
       "\"mqtt_connected\":true"
-    "}",
-    NODE_ID,
-    (unsigned long)millis(),
-    (long)WiFi.RSSI(),
-    sht31Ready ? "true" : "false"
-  );
+      "}",
+      NODE_ID,
+      (unsigned long)millis(),
+      (long)WiFi.RSSI(),
+      sht31Ready ? "true" : "false");
 
   if (written < 0 ||
-      written >= (int)sizeof(payload)) {
+      written >= (int)sizeof(payload))
+  {
     Serial.println("[HEARTBEAT] Payload too large");
     return;
   }
 
   bool published = mqtt.publish(
-    MQTT_HEARTBEAT_TOPIC,
-    payload,
-    false,
-    0
-  );
+      MQTT_HEARTBEAT_TOPIC,
+      payload,
+      false,
+      0);
 
-  if (published) {
+  if (published)
+  {
     Serial.println("[HEARTBEAT] Published");
-  } else {
+  }
+  else
+  {
     Serial.println("[HEARTBEAT] Publish failed");
   }
 }
 
 // SETUP
-void setup() {
+void setup()
+{
   Serial.begin(115200);
 
   Wire.begin(SDA_PIN, SCL_PIN);
@@ -284,19 +317,21 @@ void setup() {
   analogSetPinAttenuation(MQ2_PIN, ADC_11db);
 
   snprintf(
-    bootId,
-    sizeof(bootId),
-    "%08lx",
-    (unsigned long)esp_random()
-  );
+      bootId,
+      sizeof(bootId),
+      "%08lx",
+      (unsigned long)esp_random());
 
   Serial.println("FIRE SCOUT ESP32 FIRMWARE V2.2");
 
   sht31Ready = sht31.begin(SHT31_ADDRESS);
 
-  if (sht31Ready) {
+  if (sht31Ready)
+  {
     Serial.println("[SHT31] Found");
-  } else {
+  }
+  else
+  {
     Serial.println("[SHT31] Not found");
   }
 
@@ -311,32 +346,36 @@ void setup() {
   mqtt.setKeepAlive(10);
 
   mqtt.setWill(
-    MQTT_STATUS_TOPIC,
-    "offline",
-    true,
-    1
-  );
+      MQTT_STATUS_TOPIC,
+      "offline",
+      true,
+      1);
 
   Serial.println("[SYSTEM] Setup complete");
 }
+
 // MAIN LOOP
-void loop() {
+void loop()
+{
   maintainWiFi();
   maintainMQTT();
   maintainSHT31();
 
-  if (mqtt.connected()) {
+  if (mqtt.connected())
+  {
     mqtt.loop();
   }
 
   unsigned long now = millis();
 
-  if (now - lastSensorTime >= SENSOR_INTERVAL) {
+  if (now - lastSensorTime >= SENSOR_INTERVAL)
+  {
     lastSensorTime = now;
     publishTelemetry();
   }
 
-  if (now - lastHeartbeatTime >= HEARTBEAT_INTERVAL) {
+  if (now - lastHeartbeatTime >= HEARTBEAT_INTERVAL)
+  {
     lastHeartbeatTime = now;
     publishHeartbeat();
   }

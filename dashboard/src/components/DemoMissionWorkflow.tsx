@@ -4,9 +4,11 @@ import './DemoMissionPanel.css'
 
 type Mission = {
   mission_id: string
+  robot_id?: string
   map_id: string
   zone_id: string
   edge_id: string
+  observation_pose_id?: string
   status: string
   evidence_status: string
   is_simulated: boolean
@@ -165,9 +167,11 @@ export default function DemoMissionWorkflow({
         'POST',
         {
           mission_id: mission.mission_id,
-          robot_id: 'robot01',
-          edge_id: 'edge_A1_A2',
-          observation_pose_id: 'obs_A1_A2',
+          robot_id: mission.robot_id ?? 'robot01',
+          edge_id: mission.edge_id,
+          observation_pose_id:
+            mission.observation_pose_id ??
+            mission.edge_id.replace(/^edge_/, 'obs_'),
           observed_at: new Date().toISOString(),
           clearance_m:
             clearance === 'none'

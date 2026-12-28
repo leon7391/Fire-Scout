@@ -98,6 +98,7 @@ def init_db(db_path=DB_PATH):
         db.execute("""
             CREATE TABLE IF NOT EXISTS robot_control_state (
                 robot_id TEXT PRIMARY KEY,
+                control_mode TEXT NOT NULL DEFAULT 'AUTO_NODE_NAV',
                 estop_active INTEGER NOT NULL DEFAULT 0,
                 estop_reason TEXT,
                 estop_updated_at TEXT,
@@ -108,14 +109,33 @@ def init_db(db_path=DB_PATH):
                 last_clearance_m REAL,
                 last_edge_state TEXT,
                 last_edge_id TEXT,
+                last_waypoint_index INTEGER,
+                last_waypoint_total INTEGER,
+                last_missed_waypoints_json TEXT,
                 last_command_at TEXT
+            )
+        """)
+        _ensure_control_columns(db)
+
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS robot_collision_state (
+                robot_id TEXT PRIMARY KEY,
+                collision_monitor_active INTEGER NOT NULL DEFAULT 0,
+                blocked INTEGER NOT NULL DEFAULT 0,
+                active INTEGER NOT NULL DEFAULT 0,
+                action TEXT NOT NULL DEFAULT 'CLEAR',
+                action_type INTEGER NOT NULL DEFAULT 0,
+                polygon_name TEXT NOT NULL DEFAULT '',
+                mode TEXT NOT NULL DEFAULT 'idle',
+                last_event_at TEXT,
+                received_at TEXT NOT NULL
             )
         """)
 
         db.commit()
 
 
-def save_live_map(data, map_dir=MAP_DIR):
+def save_live_map(data, map_dir=MAP_DIR, allow_retained=False):
     if data.get("robot_id") != ROBOT_ID:
         raise ValueError("Unexpected robot_id")
 
@@ -126,7 +146,13 @@ def save_live_map(data, map_dir=MAP_DIR):
     ):
         raise ValueError("Invalid live map metadata")
 
-    timestamp = validate_timestamp(data.get("timestamp"), 15)
+    if allow_retained:
+        dt = datetime.fromisoformat(str(data.get("timestamp")).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            raise ValueError("Timestamp must include timezone")
+        timestamp = dt.astimezone(timezone.utc).isoformat()
+    else:
+        timestamp = validate_timestamp(data.get("timestamp"), 15)
 
     width = data.get("width")
     height = data.get("height")
@@ -290,6 +316,24 @@ def save_live_obstacles(data, db_path=DB_PATH):
     return {"point_count": len(cleaned), "timestamp": timestamp}
 
 
+def _ensure_control_columns(db):
+    cols = {
+        row[1]
+        for row in db.execute("PRAGMA table_info(robot_control_state)")
+    }
+    additions = {
+        "control_mode": "TEXT NOT NULL DEFAULT 'AUTO_NODE_NAV'",
+        "last_waypoint_index": "INTEGER",
+        "last_waypoint_total": "INTEGER",
+        "last_missed_waypoints_json": "TEXT",
+    }
+    for col, col_def in additions.items():
+        if col not in cols:
+            db.execute(
+                f"ALTER TABLE robot_control_state ADD COLUMN {col} {col_def}"
+            )
+
+
 def save_command_ack(data, db_path=DB_PATH):
     if data.get("robot_id") != ROBOT_ID:
         raise ValueError("Unexpected robot_id")
@@ -298,6 +342,7 @@ def save_command_ack(data, db_path=DB_PATH):
     status = str(data.get("status") or "").strip().upper()
     if not command_id or status not in (
         "ACCEPTED",
+        "IN_PROGRESS",
         "REJECTED",
         "SUCCEEDED",
         "FAILED",
@@ -327,10 +372,26 @@ def save_command_ack(data, db_path=DB_PATH):
     if edge_id is not None:
         edge_id = str(edge_id)[:64]
 
+    wp_index = data.get("waypoint_index")
+    if wp_index is not None:
+        wp_index = int(wp_index)
+
+    wp_total = data.get("waypoint_total")
+    if wp_total is not None:
+        wp_total = int(wp_total)
+
+    missed_raw = data.get("missed_waypoints")
+    missed_json = None
+    if missed_raw is not None:
+        if not isinstance(missed_raw, list):
+            raise ValueError("Invalid missed_waypoints")
+        missed_json = json.dumps([int(i) for i in missed_raw])
+
     with closing(sqlite3.connect(db_path, timeout=10)) as db:
         db.execute("""
             CREATE TABLE IF NOT EXISTS robot_control_state (
                 robot_id TEXT PRIMARY KEY,
+                control_mode TEXT NOT NULL DEFAULT 'AUTO_NODE_NAV',
                 estop_active INTEGER NOT NULL DEFAULT 0,
                 estop_reason TEXT,
                 estop_updated_at TEXT,
@@ -341,9 +402,13 @@ def save_command_ack(data, db_path=DB_PATH):
                 last_clearance_m REAL,
                 last_edge_state TEXT,
                 last_edge_id TEXT,
+                last_waypoint_index INTEGER,
+                last_waypoint_total INTEGER,
+                last_missed_waypoints_json TEXT,
                 last_command_at TEXT
             )
         """)
+        _ensure_control_columns(db)
         db.execute("""
             INSERT INTO robot_control_state (
                 robot_id,
@@ -356,9 +421,12 @@ def save_command_ack(data, db_path=DB_PATH):
                 last_clearance_m,
                 last_edge_state,
                 last_edge_id,
+                last_waypoint_index,
+                last_waypoint_total,
+                last_missed_waypoints_json,
                 last_command_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(robot_id) DO UPDATE SET
                 estop_active = excluded.estop_active,
                 estop_reason = CASE
@@ -377,6 +445,9 @@ def save_command_ack(data, db_path=DB_PATH):
                 last_clearance_m = excluded.last_clearance_m,
                 last_edge_state = excluded.last_edge_state,
                 last_edge_id = excluded.last_edge_id,
+                last_waypoint_index = excluded.last_waypoint_index,
+                last_waypoint_total = excluded.last_waypoint_total,
+                last_missed_waypoints_json = excluded.last_missed_waypoints_json,
                 last_command_at = excluded.last_command_at
         """, (
             ROBOT_ID,
@@ -389,6 +460,9 @@ def save_command_ack(data, db_path=DB_PATH):
             clearance_m,
             edge_state,
             edge_id,
+            wp_index,
+            wp_total,
+            missed_json,
             timestamp,
         ))
         db.commit()
@@ -399,16 +473,126 @@ def save_command_ack(data, db_path=DB_PATH):
         "estop_active": bool(estop_active),
         "clearance_m": clearance_m,
         "edge_state": edge_state,
+        "waypoint_index": wp_index,
+        "waypoint_total": wp_total,
     }
 
 
-def save_message(kind, data, db_path=DB_PATH, map_dir=MAP_DIR):
+def _upsert_collision_state(
+    db,
+    *,
+    monitor_active: bool,
+    blocked: bool,
+    active: bool,
+    action: str,
+    action_type: int,
+    polygon_name: str,
+    mode: str,
+    event_at: str,
+    received_at: str,
+):
+    db.execute("""
+        CREATE TABLE IF NOT EXISTS robot_collision_state (
+            robot_id TEXT PRIMARY KEY,
+            collision_monitor_active INTEGER NOT NULL DEFAULT 0,
+            blocked INTEGER NOT NULL DEFAULT 0,
+            active INTEGER NOT NULL DEFAULT 0,
+            action TEXT NOT NULL DEFAULT 'CLEAR',
+            action_type INTEGER NOT NULL DEFAULT 0,
+            polygon_name TEXT NOT NULL DEFAULT '',
+            mode TEXT NOT NULL DEFAULT 'idle',
+            last_event_at TEXT,
+            received_at TEXT NOT NULL
+        )
+    """)
+    db.execute("""
+        INSERT INTO robot_collision_state (
+            robot_id,
+            collision_monitor_active,
+            blocked,
+            active,
+            action,
+            action_type,
+            polygon_name,
+            mode,
+            last_event_at,
+            received_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(robot_id) DO UPDATE SET
+            collision_monitor_active = excluded.collision_monitor_active,
+            blocked = excluded.blocked,
+            active = excluded.active,
+            action = excluded.action,
+            action_type = excluded.action_type,
+            polygon_name = excluded.polygon_name,
+            mode = excluded.mode,
+            last_event_at = excluded.last_event_at,
+            received_at = excluded.received_at
+    """, (
+        ROBOT_ID,
+        1 if monitor_active else 0,
+        1 if blocked else 0,
+        1 if active else 0,
+        action[:32],
+        int(action_type),
+        polygon_name[:128],
+        mode[:32],
+        event_at,
+        received_at,
+    ))
+
+
+def save_collision_event(data, db_path=DB_PATH):
+    if data.get("robot_id") != ROBOT_ID:
+        raise ValueError("Unexpected robot_id")
+
+    timestamp = validate_timestamp(data.get("timestamp"), 15)
+    action_type = int(data.get("action_type", 0))
+    action = str(data.get("action") or "CLEAR").strip().upper()
+    if not action:
+        raise ValueError("Invalid collision action")
+
+    blocked = bool(data.get("blocked", action_type == 1 or action == "STOP"))
+    active = bool(data.get("active", action_type != 0 and action != "CLEAR"))
+    monitor_active = bool(data.get("collision_monitor_active", True))
+    polygon_name = str(data.get("polygon_name") or "")
+    mode = str(data.get("mode") or "idle")
+    received_at = utc_now()
+
+    with closing(sqlite3.connect(db_path, timeout=10)) as db:
+        _upsert_collision_state(
+            db,
+            monitor_active=monitor_active,
+            blocked=blocked,
+            active=active,
+            action=action,
+            action_type=action_type,
+            polygon_name=polygon_name,
+            mode=mode,
+            event_at=timestamp,
+            received_at=received_at,
+        )
+        db.commit()
+
+    return {
+        "action": action,
+        "blocked": blocked,
+        "polygon_name": polygon_name,
+        "mode": mode,
+        "collision_monitor_active": monitor_active,
+    }
+
+
+def save_message(kind, data, db_path=DB_PATH, map_dir=MAP_DIR, is_retained=False):
     if kind == "map":
-        return save_live_map(data, map_dir=map_dir)
+        return save_live_map(data, map_dir=map_dir, allow_retained=is_retained)
     if kind == "obstacles":
         return save_live_obstacles(data, db_path=db_path)
     if kind == "command_ack":
         return save_command_ack(data, db_path=db_path)
+    if kind == "collision":
+        return save_collision_event(data, db_path=db_path)
 
     if data.get("robot_id") != ROBOT_ID:
         raise ValueError("Unexpected robot_id")
@@ -436,7 +620,7 @@ def save_message(kind, data, db_path=DB_PATH, map_dir=MAP_DIR):
             """, (state, received_at, ROBOT_ID))
 
         elif kind == "heartbeat":
-            validate_timestamp(data.get("timestamp"), 15)
+            hb_ts = validate_timestamp(data.get("timestamp"), 15)
 
             tf_status = data.get("tf_status")
 
@@ -449,6 +633,26 @@ def save_message(kind, data, db_path=DB_PATH, map_dir=MAP_DIR):
                     tf_status = ?
                 WHERE robot_id = ?
             """, (received_at, tf_status, ROBOT_ID))
+
+            if "collision_monitor_active" in data or "collision_action" in data:
+                c_action = str(data.get("collision_action") or "CLEAR").strip().upper()
+                c_blocked = bool(data.get("collision_blocked", c_action == "STOP"))
+                c_active = c_action != "CLEAR"
+                c_action_type = (
+                    1 if c_blocked else (2 if c_action == "SLOWDOWN" else (0 if not c_active else 3))
+                )
+                _upsert_collision_state(
+                    db,
+                    monitor_active=bool(data.get("collision_monitor_active", False)),
+                    blocked=c_blocked,
+                    active=c_active,
+                    action=c_action,
+                    action_type=c_action_type,
+                    polygon_name=str(data.get("collision_polygon") or ""),
+                    mode="heartbeat",
+                    event_at=hb_ts,
+                    received_at=received_at,
+                )
 
         elif kind == "pose":
             if (
@@ -505,6 +709,7 @@ def save_message(kind, data, db_path=DB_PATH, map_dir=MAP_DIR):
         db.execute("""
             CREATE TABLE IF NOT EXISTS robot_control_state (
                 robot_id TEXT PRIMARY KEY,
+                control_mode TEXT NOT NULL DEFAULT 'AUTO_NODE_NAV',
                 estop_active INTEGER NOT NULL DEFAULT 0,
                 estop_reason TEXT,
                 estop_updated_at TEXT,
@@ -515,7 +720,26 @@ def save_message(kind, data, db_path=DB_PATH, map_dir=MAP_DIR):
                 last_clearance_m REAL,
                 last_edge_state TEXT,
                 last_edge_id TEXT,
+                last_waypoint_index INTEGER,
+                last_waypoint_total INTEGER,
+                last_missed_waypoints_json TEXT,
                 last_command_at TEXT
+            )
+        """)
+        _ensure_control_columns(db)
+
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS robot_collision_state (
+                robot_id TEXT PRIMARY KEY,
+                collision_monitor_active INTEGER NOT NULL DEFAULT 0,
+                blocked INTEGER NOT NULL DEFAULT 0,
+                active INTEGER NOT NULL DEFAULT 0,
+                action TEXT NOT NULL DEFAULT 'CLEAR',
+                action_type INTEGER NOT NULL DEFAULT 0,
+                polygon_name TEXT NOT NULL DEFAULT '',
+                mode TEXT NOT NULL DEFAULT 'idle',
+                last_event_at TEXT,
+                received_at TEXT NOT NULL
             )
         """)
 
@@ -534,13 +758,25 @@ def on_connect(client, userdata, flags, reason_code, properties):
         qos=1
     )
 
-    print("[MQTT] Subscribed robot01 topics (status, heartbeat, pose, map, obstacles, command_ack)", flush=True)
+    print(
+        "[MQTT] Subscribed robot01 topics "
+        "(status, heartbeat, pose, map, obstacles, command_ack, collision)",
+        flush=True,
+    )
 
 
 def on_message(client, userdata, message):
     kind = message.topic.rsplit("/", 1)[-1]
 
-    if kind not in ("status", "heartbeat", "pose", "map", "obstacles", "command_ack"):
+    if kind not in (
+        "status",
+        "heartbeat",
+        "pose",
+        "map",
+        "obstacles",
+        "command_ack",
+        "collision",
+    ):
         return
 
     if kind == "map":
@@ -559,7 +795,7 @@ def on_message(client, userdata, message):
         if not isinstance(data, dict):
             raise ValueError("Payload is not an object")
 
-        result = save_message(kind, data)
+        result = save_message(kind, data, is_retained=bool(message.retain))
 
         if kind == "map":
             print(

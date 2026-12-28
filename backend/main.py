@@ -1,13 +1,21 @@
 
+import math
 import os
+import re
 
 from datetime import datetime, timezone
+from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, Field
 
-from .database import fetch_all, fetch_one
+from .auth import require_operator, require_viewer_or_operator
+from .database import execute_write, fetch_all, fetch_one
+from .fire_assessment import analyze_fire_condition, reading_mq2_voltage
 
+from .routes.auth import router as auth_router
 from .routes.monitoring import router as monitoring_router
 from .routes.maps import router as maps_router
 from .routes.spatial import router as spatial_router
@@ -16,6 +24,9 @@ from .routes.demo_evidence import router as demo_evidence_router
 from .routes.demo_routes import router as demo_routes_router
 from .routes.demo_incidents import router as demo_incidents_router
 from .routes.robots import router as robots_router
+from .routes.guidance import router as guidance_router
+
+DASHBOARD_DIST_DIR = Path(__file__).resolve().parents[1] / "dashboard" / "dist"
 
 app = FastAPI(
     title="FIRE SCOUT API",
@@ -23,6 +34,7 @@ app = FastAPI(
     version="1.0.0"
 )
 
+app.include_router(auth_router)
 app.include_router(maps_router)
 app.include_router(monitoring_router)
 app.include_router(spatial_router)
@@ -31,6 +43,36 @@ app.include_router(demo_evidence_router)
 app.include_router(demo_routes_router)
 app.include_router(demo_incidents_router)
 app.include_router(robots_router)
+app.include_router(guidance_router)
+
+_PUBLIC_API_PATHS = {
+    "/api/health",
+    "/api/auth/login",
+    "/api/auth/logout",
+    "/api/auth/me",
+}
+
+
+@app.middleware("http")
+async def enforce_rbac_middleware(request: Request, call_next):
+    path = request.url.path
+    if (
+        path.startswith("/api/")
+        and path not in _PUBLIC_API_PATHS
+        and request.method != "OPTIONS"
+    ):
+        try:
+            if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+                require_operator(request)
+            else:
+                require_viewer_or_operator(request)
+        except HTTPException as exc:
+            return JSONResponse(
+                status_code=exc.status_code,
+                content={"detail": exc.detail},
+            )
+    return await call_next(request)
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -38,7 +80,7 @@ app.add_middleware(
         "http://localhost:5173",
         "http://127.0.0.1:5173"
     ],
-    allow_credentials=False,
+    allow_credentials=True,
     allow_methods=["GET", "POST"],
     allow_headers=["*"]
 )
@@ -163,12 +205,33 @@ def get_node_or_404(node_id):
 
 
 @app.get("/")
-def root():
+def root(request: Request):
+    index_file = DASHBOARD_DIST_DIR / "index.html"
+    accept = (request.headers.get("accept") or "").lower()
+    if index_file.is_file() and "text/html" in accept:
+        return FileResponse(index_file, media_type="text/html")
     return {
         "project": "FIRE SCOUT",
         "api_version": "1.0.0",
         "status": "running"
     }
+
+
+@app.get("/favicon.svg")
+def dashboard_favicon():
+    favicon = DASHBOARD_DIST_DIR / "favicon.svg"
+    if favicon.is_file():
+        return FileResponse(favicon, media_type="image/svg+xml")
+    raise HTTPException(status_code=404, detail="Not found")
+
+
+@app.get("/assets/{asset_path:path}")
+def dashboard_asset(asset_path: str):
+    assets_root = (DASHBOARD_DIST_DIR / "assets").resolve()
+    target = (assets_root / asset_path).resolve()
+    if not target.is_relative_to(assets_root) or not target.is_file():
+        raise HTTPException(status_code=404, detail="Asset not found")
+    return FileResponse(target)
 
 
 @app.get("/api/health")
@@ -205,6 +268,47 @@ def get_node(node_id: str):
     return get_node_or_404(node_id)
 
 
+class NodePlacement(BaseModel):
+    map_id: str = Field(min_length=1, max_length=64)
+    map_x: float
+    map_y: float
+    map_frame: str = Field(default="map", min_length=1, max_length=32)
+
+
+@app.post("/api/nodes/{node_id}/placement")
+def set_node_placement(
+    node_id: str,
+    body: NodePlacement,
+    request: Request
+):
+    require_operator(request)
+
+    if not re.fullmatch(r"^[a-zA-Z0-9_-]+$", body.map_id):
+        raise HTTPException(status_code=422, detail="Invalid map_id")
+
+    if not (math.isfinite(body.map_x) and math.isfinite(body.map_y)):
+        raise HTTPException(status_code=422, detail="Invalid map coordinates")
+
+    get_node_or_404(node_id)
+
+    execute_write("""
+        UPDATE sensor_nodes
+        SET map_id = :map_id,
+            map_x = :map_x,
+            map_y = :map_y,
+            map_frame = :map_frame
+        WHERE node_id = :node_id
+    """, {
+        "node_id": node_id,
+        "map_id": body.map_id,
+        "map_x": round(body.map_x, 4),
+        "map_y": round(body.map_y, 4),
+        "map_frame": body.map_frame,
+    })
+
+    return get_node_or_404(node_id)
+
+
 @app.get("/api/nodes/{node_id}/latest")
 def get_latest(node_id: str):
 
@@ -224,7 +328,33 @@ def get_latest(node_id: str):
             detail="No sensor readings"
         )
 
+    reading["mq2_voltage"] = reading_mq2_voltage(reading)
     return reading
+
+
+@app.get("/api/nodes/{node_id}/assessment")
+def get_node_assessment(
+    node_id: str,
+    limit: int = Query(20, ge=1, le=100)
+):
+    node = get_node_or_404(node_id)
+
+    readings = fetch_all("""
+        SELECT *
+        FROM sensor_readings
+        WHERE node_id = :node_id
+        ORDER BY id DESC
+        LIMIT :limit
+    """, {
+        "node_id": node_id,
+        "limit": limit
+    })
+
+    chronological = list(reversed(readings))
+    for item in chronological:
+        item["mq2_voltage"] = reading_mq2_voltage(item)
+
+    return analyze_fire_condition(node, chronological)
 
 
 @app.get("/api/nodes/{node_id}/history")
@@ -246,7 +376,10 @@ def get_history(
         "limit": limit
     })
 
-    return list(reversed(readings))
+    chronological = list(reversed(readings))
+    for item in chronological:
+        item["mq2_voltage"] = reading_mq2_voltage(item)
+    return chronological
 
 
 @app.get("/api/overview")

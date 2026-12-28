@@ -1,5 +1,5 @@
 
-import { useEffect, useState, type MouseEvent } from 'react'
+import { useCallback, useEffect, useRef, useState, type MouseEvent } from 'react'
 import './RobotMap.css'
 
 type NodeInfo = {
@@ -55,14 +55,32 @@ type RobotCommandSummary = {
     clearance_m: number | null
     edge_state: string | null
     edge_id: string | null
+    waypoint_index: number | null
+    waypoint_total: number | null
+    missed_waypoints: number[] | null
     updated_at: string | null
 }
 
+type RobotControlMode = 'AUTO_NODE_NAV' | 'MANUAL_WASD'
+
 type RobotControlState = {
+    control_mode?: RobotControlMode
     estop_active: boolean
     estop_reason: string | null
     estop_updated_at: string | null
     last_command: RobotCommandSummary | null
+}
+
+type RobotCollisionState = {
+    monitor_active: boolean
+    blocked: boolean
+    active: boolean
+    action: string
+    action_type: number
+    polygon_name: string
+    mode: string
+    last_event_at: string | null
+    stale: boolean
 }
 
 type RobotLiveState = {
@@ -84,12 +102,67 @@ type RobotLiveState = {
     tf_age_seconds: number | null
     pose: RobotPose | null
     obstacles?: RobotObstacles
+    collision?: RobotCollisionState
     control?: RobotControlState
 }
 
 type Props = {
     nodes: NodeInfo[]
     robotId?: string
+    canControl?: boolean
+}
+
+// Physical FIRE-SCOUT robot dimensions (meters): 30 cm length x 26 cm width x 10 cm height
+const ROBOT_LENGTH_M = 0.30
+const ROBOT_WIDTH_M = 0.26
+const ROBOT_HEIGHT_M = 0.10
+
+type SurroundingDistances = {
+    front: number | null
+    left: number | null
+    right: number | null
+    back: number | null
+    nearest: number | null
+}
+
+function computeSurroundingDistances(
+    pose: RobotPose,
+    points: [number, number][]
+): SurroundingDistances {
+    let front: number | null = null
+    let left: number | null = null
+    let right: number | null = null
+    let back: number | null = null
+    let nearest: number | null = null
+
+    const c = Math.cos(pose.yaw)
+    const s = Math.sin(pose.yaw)
+
+    for (const [mx, my] of points) {
+        if (!Number.isFinite(mx) || !Number.isFinite(my)) continue
+        const dx = mx - pose.x
+        const dy = my - pose.y
+        const dist = Math.hypot(dx, dy)
+        if (!Number.isFinite(dist) || dist < 0.05) continue
+
+        // Project world delta into robot local frame (+X forward, +Y left)
+        const rx = c * dx + s * dy
+        const ry = -s * dx + c * dy
+        const relAngle = Math.atan2(ry, rx) // [-pi, pi]
+
+        if (nearest == null || dist < nearest) nearest = dist
+        if (Math.abs(relAngle) <= Math.PI / 4) {
+            if (front == null || dist < front) front = dist
+        } else if (relAngle > Math.PI / 4 && relAngle <= (3 * Math.PI) / 4) {
+            if (left == null || dist < left) left = dist
+        } else if (relAngle < -Math.PI / 4 && relAngle >= (-3 * Math.PI) / 4) {
+            if (right == null || dist < right) right = dist
+        } else {
+            if (back == null || dist < back) back = dist
+        }
+    }
+
+    return { front, left, right, back, nearest }
 }
 
 function worldToPixel(
@@ -190,9 +263,25 @@ function formatPoseReason(reason: string): string {
     }
 }
 
+const CODE_TO_WASD: Record<string, string> = {
+    KeyW: 'W',
+    KeyA: 'A',
+    KeyS: 'S',
+    KeyD: 'D'
+}
+
+function extractWasdKey(e: KeyboardEvent): string | null {
+    if (e.code && CODE_TO_WASD[e.code]) {
+        return CODE_TO_WASD[e.code]
+    }
+    const upper = e.key.toUpperCase()
+    return ['W', 'A', 'S', 'D'].includes(upper) ? upper : null
+}
+
 export default function RobotMap({
     nodes,
-    robotId = 'robot01'
+    robotId = 'robot01',
+    canControl = true
 }: Props) {
     const [map, setMap] = useState<MapData | null>(null)
     const [loading, setLoading] = useState(true)
@@ -205,14 +294,45 @@ export default function RobotMap({
     const [showObstacles, setShowObstacles] = useState(true)
 
     const [pickGoalMode, setPickGoalMode] = useState(false)
+    const [pickInitialPoseMode, setPickInitialPoseMode] = useState(false)
+    const [pickWaypointMode, setPickWaypointMode] = useState(false)
+    const [placeNodeId, setPlaceNodeId] = useState('')
+    const [placeNodeMode, setPlaceNodeMode] = useState(false)
+    const [navNodeId, setNavNodeId] = useState('')
+    const [standoffM, setStandoffM] = useState(0.8)
+    const [speedScale, setSpeedScale] = useState(0.75)
+    const [activeKeys, setActiveKeys] = useState<string[]>([])
+    const activeKeysRef = useRef<Set<string>>(new Set())
+    const pointerKeysRef = useRef<Set<string>>(new Set())
+    const moveAbortRef = useRef<AbortController | null>(null)
+    const teleopSessionRef = useRef<string>(
+        `ui_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
+    )
+    const teleopSeqRef = useRef<number>(0)
+    const keepaliveTimerRef = useRef<number | null>(null)
+    const backupStopTimerRef = useRef<number | null>(null)
     const [goalTarget, setGoalTarget] = useState<{
         x: number
         y: number
         yawDeg: number
     } | null>(null)
+    const [initialPoseTarget, setInitialPoseTarget] = useState<{
+        x: number
+        y: number
+        yawDeg: number
+    } | null>(null)
+    const [waypoints, setWaypoints] = useState<
+        { x: number; y: number; yawDeg: number }[]
+    >([])
+    const [waypointLoops, setWaypointLoops] = useState(0)
     const [controlBusy, setControlBusy] = useState(false)
     const [controlMessage, setControlMessage] = useState('')
     const [controlError, setControlError] = useState('')
+
+    const controlMode: RobotControlMode =
+        robot?.control?.control_mode === 'MANUAL_WASD'
+            ? 'MANUAL_WASD'
+            : 'AUTO_NODE_NAV'
 
     useEffect(() => {
         let active = true
@@ -293,15 +413,16 @@ export default function RobotMap({
 
         void loadRobot()
 
+        const pollMs = controlMode === 'MANUAL_WASD' ? 500 : 1500
         const timer = window.setInterval(() => {
             void loadRobot()
-        }, 2000)
+        }, pollMs)
 
         return () => {
             active = false
             window.clearInterval(timer)
         }
-    }, [robotId])
+    }, [robotId, controlMode])
 
     const markers = map?.available
         ? nodes.flatMap((node) => {
@@ -337,9 +458,29 @@ export default function RobotMap({
         })
         : []
 
-    const markerRadius = map?.available
-        ? Math.max(5, Math.min(map.width, map.height) * 0.012)
-        : 6
+    // True physical metric scaling in map pixel units
+    const resolution = map?.available && map.resolution > 0 ? map.resolution : 0.05
+    const minMapDim = map?.available ? Math.min(map.width, map.height) : 100
+
+    const robotLenPx = ROBOT_LENGTH_M / resolution
+    const robotWidPx = ROBOT_WIDTH_M / resolution
+    const markerRadius = Math.max(1.2, Math.min(5.0, 0.08 / resolution))
+    const obstacleDotRadius = Math.max(0.35, Math.min(1.2, 0.025 / resolution))
+    const labelFontSize = Math.max(2.2, Math.min(11, minMapDim * 0.042))
+    const labelStrokeWidth = Math.max(0.3, labelFontSize * 0.14)
+
+    const fitBaseWidthPx =
+        map?.available && map.height > 0
+            ? Math.max(120, Math.round(560 * (map.width / map.height)))
+            : 800
+    const canvasWidthStyle = `min(${zoom}%, ${Math.round((fitBaseWidthPx * zoom) / 100)}px)`
+
+    const surrounding =
+        robot?.pose &&
+        robot.obstacles?.status === 'fresh' &&
+        robot.obstacles.points.length > 0
+            ? computeSurroundingDistances(robot.pose, robot.obstacles.points)
+            : null
 
     const robotAlignment = (() => {
         if (!map?.available || !robot?.pose) {
@@ -424,10 +565,6 @@ export default function RobotMap({
         return out
     })()
 
-    const obstacleDotRadius = map?.available
-        ? Math.max(1.8, markerRadius * 0.42)
-        : 2
-
     const connectionBadgeClass = !robot
         ? 'unknown'
         : robot.connection_status === 'ONLINE'
@@ -445,13 +582,330 @@ export default function RobotMap({
         : null
 
     const estopActive = Boolean(robot?.control?.estop_active)
+    const isManualMode = controlMode === 'MANUAL_WASD'
+    const isAutoMode = controlMode === 'AUTO_NODE_NAV'
+    const canDriveWasd = Boolean(
+        canControl && isManualMode && robot?.is_online && !estopActive
+    )
     const canDispatchGoal = Boolean(
         !controlBusy &&
+        isAutoMode &&
         robot?.is_online &&
         robot?.pose_fresh &&
         !estopActive &&
         goalTarget
     )
+    const canSendWaypoints = Boolean(
+        !controlBusy &&
+        isAutoMode &&
+        robot?.is_online &&
+        robot?.pose_fresh &&
+        !estopActive &&
+        waypoints.length > 0
+    )
+    const canApplyInitialPose = Boolean(
+        !controlBusy &&
+        robot?.is_online &&
+        initialPoseTarget
+    )
+
+    const selectedNavNode = nodes.find(
+        (n) => n.node_id === (navNodeId || nodes[0]?.node_id)
+    )
+    const selectedNavNodePlaced = Boolean(
+        selectedNavNode &&
+        selectedNavNode.map_x != null &&
+        selectedNavNode.map_y != null &&
+        Number.isFinite(selectedNavNode.map_x) &&
+        Number.isFinite(selectedNavNode.map_y)
+    )
+    const canNavigateToNode = Boolean(
+        !controlBusy &&
+        isAutoMode &&
+        robot?.is_online &&
+        robot?.pose_fresh &&
+        !estopActive &&
+        selectedNavNode &&
+        selectedNavNodePlaced
+    )
+
+    const clearKeepaliveTimer = useCallback(() => {
+        if (keepaliveTimerRef.current !== null) {
+            window.clearTimeout(keepaliveTimerRef.current)
+            keepaliveTimerRef.current = null
+        }
+    }, [])
+
+    const clearBackupStopTimer = useCallback(() => {
+        if (backupStopTimerRef.current !== null) {
+            window.clearTimeout(backupStopTimerRef.current)
+            backupStopTimerRef.current = null
+        }
+    }, [])
+
+    const sendTeleop = useCallback(
+        async (keys: string[], stop = false, ttlMs = 180) => {
+            const isStop = stop || keys.length === 0
+            teleopSeqRef.current += 1
+            const seq = teleopSeqRef.current
+            const sessionId = teleopSessionRef.current
+
+            // Abort any in-flight move request immediately so a late keepalive
+            // cannot overwrite a release stop packet.
+            if (moveAbortRef.current) {
+                moveAbortRef.current.abort()
+                moveAbortRef.current = null
+            }
+
+            let controller: AbortController | null = null
+            if (!isStop) {
+                controller = new AbortController()
+                moveAbortRef.current = controller
+            }
+
+            try {
+                const body = isStop
+                    ? {
+                        keys: [],
+                        stop: true,
+                        seq,
+                        session_id: sessionId
+                    }
+                    : {
+                        keys,
+                        speed_scale: speedScale,
+                        ttl_ms: ttlMs,
+                        stop: false,
+                        seq,
+                        session_id: sessionId
+                    }
+
+                const response = await fetch(
+                    `/api/robots/${encodeURIComponent(robotId)}/teleop`,
+                    {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify(body),
+                        cache: 'no-store',
+                        keepalive: isStop,
+                        signal: controller?.signal
+                    }
+                )
+                if (!response.ok) {
+                    const data = await response.json().catch(() => null)
+                    if (!isStop && data?.detail) {
+                        setControlError(String(data.detail))
+                    }
+                }
+            } catch {
+                // Aborted move requests or transient errors are safely covered
+                // by immediate stop packets and short Pi dead-man timeout.
+            } finally {
+                if (controller && moveAbortRef.current === controller) {
+                    moveAbortRef.current = null
+                }
+            }
+        },
+        [robotId, speedScale]
+    )
+
+    const scheduleKeepalive = useCallback(
+        (delayMs = 110) => {
+            clearKeepaliveTimer()
+            if (activeKeysRef.current.size === 0) return
+            keepaliveTimerRef.current = window.setTimeout(() => {
+                keepaliveTimerRef.current = null
+                const list = Array.from(activeKeysRef.current)
+                if (list.length > 0) {
+                    void sendTeleop(list, false, 320)
+                    scheduleKeepalive(100)
+                }
+            }, delayMs)
+        },
+        [clearKeepaliveTimer, sendTeleop]
+    )
+
+    const dispatchImmediateStop = useCallback(() => {
+        clearKeepaliveTimer()
+        clearBackupStopTimer()
+        void sendTeleop([], true)
+        // Send one redundant stop pulse 40ms later if still idle, protecting
+        // against a dropped Wi-Fi packet without interfering with rapid re-presses.
+        backupStopTimerRef.current = window.setTimeout(() => {
+            backupStopTimerRef.current = null
+            if (activeKeysRef.current.size === 0) {
+                void sendTeleop([], true)
+            }
+        }, 40)
+    }, [clearKeepaliveTimer, clearBackupStopTimer, sendTeleop])
+
+    const releaseAllWasd = useCallback(() => {
+        activeKeysRef.current.clear()
+        pointerKeysRef.current.clear()
+        setActiveKeys([])
+        dispatchImmediateStop()
+    }, [dispatchImmediateStop])
+
+    const pressWasdKey = useCallback(
+        (key: string, fromPointer = false) => {
+            if (!canDriveWasd) return
+            const upper = key.toUpperCase()
+            if (!['W', 'A', 'S', 'D'].includes(upper)) return
+            if (fromPointer) {
+                pointerKeysRef.current.add(upper)
+            }
+            if (!activeKeysRef.current.has(upper)) {
+                clearBackupStopTimer()
+                activeKeysRef.current.add(upper)
+                const list = Array.from(activeKeysRef.current)
+                setActiveKeys(list)
+                // Short 220ms TTL on initial press so quick taps cannot coast,
+                // followed by 100ms keepalive pulses (320ms TTL) only if still held.
+                void sendTeleop(list, false, 220)
+                scheduleKeepalive(110)
+            }
+        },
+        [canDriveWasd, clearBackupStopTimer, sendTeleop, scheduleKeepalive]
+    )
+
+    const releaseWasdKey = useCallback(
+        (key: string) => {
+            const upper = key.toUpperCase()
+            pointerKeysRef.current.delete(upper)
+            if (activeKeysRef.current.delete(upper)) {
+                const list = Array.from(activeKeysRef.current)
+                setActiveKeys(list)
+                if (list.length === 0) {
+                    dispatchImmediateStop()
+                } else {
+                    void sendTeleop(list, false, 220)
+                    scheduleKeepalive(100)
+                }
+            }
+        },
+        [dispatchImmediateStop, sendTeleop, scheduleKeepalive]
+    )
+
+    const releasePointerWasd = useCallback(() => {
+        if (pointerKeysRef.current.size === 0) return
+        let changed = false
+        for (const k of pointerKeysRef.current) {
+            if (activeKeysRef.current.delete(k)) {
+                changed = true
+            }
+        }
+        pointerKeysRef.current.clear()
+        if (changed) {
+            const list = Array.from(activeKeysRef.current)
+            setActiveKeys(list)
+            if (list.length === 0) {
+                dispatchImmediateStop()
+            } else {
+                void sendTeleop(list, false, 220)
+                scheduleKeepalive(100)
+            }
+        }
+    }, [dispatchImmediateStop, sendTeleop, scheduleKeepalive])
+
+    // Keyboard WASD listener + per-hold keepalive + instant release stop (<50ms)
+    useEffect(() => {
+        if (!canDriveWasd) {
+            if (activeKeysRef.current.size > 0 || pointerKeysRef.current.size > 0) {
+                activeKeysRef.current.clear()
+                pointerKeysRef.current.clear()
+                setActiveKeys([])
+                dispatchImmediateStop()
+            }
+            return
+        }
+
+        function onKeyDown(e: KeyboardEvent) {
+            const target = e.target as HTMLElement | null
+            if (
+                target &&
+                (target.tagName === 'INPUT' ||
+                    target.tagName === 'SELECT' ||
+                    target.tagName === 'TEXTAREA')
+            ) {
+                return
+            }
+
+            if (e.code === 'Space') {
+                e.preventDefault()
+                releaseAllWasd()
+                return
+            }
+
+            const key = extractWasdKey(e)
+            if (key) {
+                e.preventDefault()
+                if (!e.repeat) {
+                    pressWasdKey(key, false)
+                }
+            }
+        }
+
+        function onKeyUp(e: KeyboardEvent) {
+            const key = extractWasdKey(e)
+            if (key) {
+                e.preventDefault()
+                releaseWasdKey(key)
+            }
+        }
+
+        function onWindowBlur() {
+            releaseAllWasd()
+        }
+
+        function onVisibilityChange() {
+            if (document.hidden) {
+                releaseAllWasd()
+            }
+        }
+
+        window.addEventListener('keydown', onKeyDown)
+        window.addEventListener('keyup', onKeyUp)
+        window.addEventListener('mouseup', releasePointerWasd)
+        window.addEventListener('touchend', releasePointerWasd)
+        window.addEventListener('touchcancel', releasePointerWasd)
+        window.addEventListener('pointerup', releasePointerWasd)
+        window.addEventListener('pointercancel', releasePointerWasd)
+        window.addEventListener('blur', onWindowBlur)
+        document.addEventListener('visibilitychange', onVisibilityChange)
+
+        return () => {
+            window.removeEventListener('keydown', onKeyDown)
+            window.removeEventListener('keyup', onKeyUp)
+            window.removeEventListener('mouseup', releasePointerWasd)
+            window.removeEventListener('touchend', releasePointerWasd)
+            window.removeEventListener('touchcancel', releasePointerWasd)
+            window.removeEventListener('pointerup', releasePointerWasd)
+            window.removeEventListener('pointercancel', releasePointerWasd)
+            window.removeEventListener('blur', onWindowBlur)
+            document.removeEventListener('visibilitychange', onVisibilityChange)
+            clearKeepaliveTimer()
+            clearBackupStopTimer()
+        }
+    }, [
+        canDriveWasd,
+        pressWasdKey,
+        releaseWasdKey,
+        releasePointerWasd,
+        releaseAllWasd,
+        dispatchImmediateStop,
+        clearKeepaliveTimer,
+        clearBackupStopTimer
+    ])
+
+    async function switchControlMode(nextMode: RobotControlMode) {
+        if (controlBusy || nextMode === controlMode) return
+        releaseAllWasd()
+        setPickGoalMode(false)
+        setPickInitialPoseMode(false)
+        setPickWaypointMode(false)
+        setPlaceNodeMode(false)
+        await postRobotControl('mode', { mode: nextMode })
+    }
 
     const goalPixel =
         map?.available && goalTarget
@@ -463,6 +917,30 @@ export default function RobotMap({
                 map.height
             )
             : null
+
+    const initialPosePixel =
+        map?.available && initialPoseTarget
+            ? worldToPixel(
+                initialPoseTarget.x,
+                initialPoseTarget.y,
+                map.origin,
+                map.resolution,
+                map.height
+            )
+            : null
+
+    const waypointPixels = map?.available
+        ? waypoints.map((wp) => ({
+            wp,
+            ...worldToPixel(
+                wp.x,
+                wp.y,
+                map.origin,
+                map.resolution,
+                map.height
+            )
+        }))
+        : []
 
     async function postRobotControl(path: string, payload?: unknown) {
         if (controlBusy) return
@@ -498,8 +976,16 @@ export default function RobotMap({
         }
     }
 
-    function handleMapClick(event: MouseEvent<SVGSVGElement>) {
-        if (!pickGoalMode || !map?.available) return
+    async function handleMapClick(event: MouseEvent<SVGSVGElement>) {
+        if (
+            (!pickGoalMode &&
+                !placeNodeMode &&
+                !pickInitialPoseMode &&
+                !pickWaypointMode) ||
+            !map?.available
+        ) {
+            return
+        }
         const rect = event.currentTarget.getBoundingClientRect()
         if (rect.width <= 0 || rect.height <= 0) return
 
@@ -512,6 +998,73 @@ export default function RobotMap({
             map.resolution,
             map.height
         )
+
+        if (pickInitialPoseMode) {
+            setInitialPoseTarget((prev) => ({
+                x: Number(world.x.toFixed(3)),
+                y: Number(world.y.toFixed(3)),
+                yawDeg: prev?.yawDeg ?? 0
+            }))
+            setPickInitialPoseMode(false)
+            return
+        }
+
+        if (pickWaypointMode) {
+            setWaypoints((prev) => {
+                if (prev.length >= 20) return prev
+                const nextX = Number(world.x.toFixed(3))
+                const nextY = Number(world.y.toFixed(3))
+                let yawDeg = 0
+                if (prev.length > 0) {
+                    const last = prev[prev.length - 1]
+                    yawDeg = Math.round(
+                        (Math.atan2(nextY - last.y, nextX - last.x) * 180) /
+                            Math.PI
+                    )
+                }
+                return [...prev, { x: nextX, y: nextY, yawDeg }]
+            })
+            return
+        }
+
+        if (placeNodeMode) {
+            const targetNodeId = placeNodeId || nodes[0]?.node_id || ''
+            setPlaceNodeMode(false)
+            if (!targetNodeId) return
+            setControlBusy(true)
+            setControlError('')
+            setControlMessage('')
+            try {
+                const res = await fetch(
+                    `/api/nodes/${encodeURIComponent(targetNodeId)}/placement`,
+                    {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                            map_id: map.map_id,
+                            map_x: Number(world.x.toFixed(3)),
+                            map_y: Number(world.y.toFixed(3)),
+                            map_frame: map.frame_id
+                        }),
+                        cache: 'no-store'
+                    }
+                )
+                const data = await res.json().catch(() => null)
+                if (!res.ok) {
+                    throw new Error(
+                        data?.detail ? String(data.detail) : `HTTP ${res.status}`
+                    )
+                }
+                setControlMessage(
+                    `Placed ${targetNodeId} at (${world.x.toFixed(2)}m, ${world.y.toFixed(2)}m) on ${map.map_id}`
+                )
+            } catch (err) {
+                setControlError(String(err))
+            } finally {
+                setControlBusy(false)
+            }
+            return
+        }
 
         setGoalTarget((prev) => ({
             x: Number(world.x.toFixed(3)),
@@ -557,6 +1110,23 @@ export default function RobotMap({
                         <span className={`fs-robot-badge pose-${poseBadgeClass}`}>
                             POSE: {robot ? robot.pose_status.toUpperCase() : 'UNAVAILABLE'}
                         </span>
+                        {robot?.collision?.monitor_active && (
+                            <span
+                                className={`fs-robot-badge ${
+                                    robot.collision.blocked
+                                        ? 'offline'
+                                        : robot.collision.active
+                                            ? 'pose-stale'
+                                            : 'online'
+                                }`}
+                            >
+                                {robot.collision.blocked
+                                    ? 'COLLISION STOP'
+                                    : robot.collision.active
+                                        ? `COLLISION: ${robot.collision.action}`
+                                        : 'SHIELD: CLEAR'}
+                            </span>
+                        )}
                     </div>
 
                     {robot && (
@@ -644,93 +1214,657 @@ export default function RobotMap({
                                         : 'Stale'}
                             </strong>
                         </div>
+
+                        <div>
+                            <span>Robot Size</span>
+                            <strong>
+                                {Math.round(ROBOT_WIDTH_M * 100)}×
+                                {Math.round(ROBOT_LENGTH_M * 100)}×
+                                {Math.round(ROBOT_HEIGHT_M * 100)} cm
+                            </strong>
+                        </div>
                     </div>
                 )}
 
-                {/* CP10: OPERATOR SAFETY & CONTROL BAR */}
-                <div className="fs-robot-controls">
-                    <div className="fs-robot-controls-row">
-                        <button
-                            type="button"
-                            className="fs-btn-estop"
-                            disabled={controlBusy}
-                            onClick={() =>
-                                void postRobotControl('estop', {
-                                    action: 'STOP',
-                                    reason: 'Operator dashboard E-STOP'
-                                })
+                {surrounding && (
+                    <div className="fs-surround-bar">
+                        <span className="fs-surround-title">360° LiDAR Distance:</span>
+                        <span
+                            className={
+                                surrounding.front != null && surrounding.front < 0.4
+                                    ? 'fs-dist-warn'
+                                    : ''
                             }
                         >
-                            E-STOP
-                        </button>
+                            Front:{' '}
+                            <strong>
+                                {surrounding.front != null
+                                    ? `${surrounding.front.toFixed(2)}m`
+                                    : '--'}
+                            </strong>
+                        </span>
+                        <span
+                            className={
+                                surrounding.left != null && surrounding.left < 0.4
+                                    ? 'fs-dist-warn'
+                                    : ''
+                            }
+                        >
+                            Left:{' '}
+                            <strong>
+                                {surrounding.left != null
+                                    ? `${surrounding.left.toFixed(2)}m`
+                                    : '--'}
+                            </strong>
+                        </span>
+                        <span
+                            className={
+                                surrounding.right != null && surrounding.right < 0.4
+                                    ? 'fs-dist-warn'
+                                    : ''
+                            }
+                        >
+                            Right:{' '}
+                            <strong>
+                                {surrounding.right != null
+                                    ? `${surrounding.right.toFixed(2)}m`
+                                    : '--'}
+                            </strong>
+                        </span>
+                        <span
+                            className={
+                                surrounding.back != null && surrounding.back < 0.4
+                                    ? 'fs-dist-warn'
+                                    : ''
+                            }
+                        >
+                            Back:{' '}
+                            <strong>
+                                {surrounding.back != null
+                                    ? `${surrounding.back.toFixed(2)}m`
+                                    : '--'}
+                            </strong>
+                        </span>
+                        <span
+                            className={
+                                surrounding.nearest != null && surrounding.nearest < 0.4
+                                    ? 'fs-dist-warn'
+                                    : ''
+                            }
+                        >
+                            Nearest:{' '}
+                            <strong>
+                                {surrounding.nearest != null
+                                    ? `${surrounding.nearest.toFixed(2)}m`
+                                    : '--'}
+                            </strong>
+                        </span>
+                    </div>
+                )}
 
-                        {estopActive && (
+                {/* CP10: 2-MODE OPERATOR SAFETY & CONTROL BAR */}
+                <div className="fs-robot-controls">
+                    {!canControl ? (
+                        <>
+                            <div className="fs-readonly-notice">
+                                Chế độ chỉ xem (<strong>Viewer</strong>) — chỉ tài khoản{' '}
+                                <strong>Operator</strong> mới có quyền điều khiển robot, gửi
+                                Waypoints hoặc bấm E-STOP.
+                            </div>
+                            {estopActive && (
+                                <div className="fs-estop-banner">
+                                    E-STOP ACTIVE — Both Auto Nav &amp; Manual WASD are locked (
+                                    {robot?.control?.estop_reason ?? 'Operator E-STOP'})
+                                </div>
+                            )}
+                            {robot?.collision?.active && (
+                                <div
+                                    className={
+                                        robot.collision.blocked
+                                            ? 'fs-estop-banner'
+                                            : 'fs-collision-warn-banner'
+                                    }
+                                >
+                                    {robot.collision.blocked
+                                        ? 'COLLISION MONITOR STOP'
+                                        : `COLLISION MONITOR ${robot.collision.action}`}
+                                    {robot.collision.polygon_name
+                                        ? ` (${robot.collision.polygon_name})`
+                                        : ''}
+                                </div>
+                            )}
+                        </>
+                    ) : (
+                    <>
+                    <div className="fs-mode-bar">
+                        <div className="fs-mode-switch" role="group" aria-label="Robot control mode">
                             <button
                                 type="button"
-                                className="fs-btn-clear-estop"
+                                className={`fs-mode-btn ${isAutoMode ? 'active-auto' : ''}`}
                                 disabled={controlBusy}
-                                onClick={() =>
-                                    void postRobotControl('estop', {
-                                        action: 'CLEAR',
-                                        reason: 'Cleared by operator'
-                                    })
-                                }
+                                onClick={() => void switchControlMode('AUTO_NODE_NAV')}
                             >
-                                Clear E-STOP
+                                Mode 1: Auto Nav to Node
                             </button>
-                        )}
 
-                        <button
-                            type="button"
-                            className="fs-btn-ctrl"
-                            disabled={controlBusy || !robot?.is_online}
-                            onClick={() => void postRobotControl('inspect', {})}
-                        >
-                            Inspect Here (LiDAR)
-                        </button>
+                            <button
+                                type="button"
+                                className={`fs-mode-btn ${isManualMode ? 'active-manual' : ''}`}
+                                disabled={controlBusy}
+                                onClick={() => void switchControlMode('MANUAL_WASD')}
+                            >
+                                Mode 2: Manual WASD Teleop
+                            </button>
+                        </div>
 
-                        <button
-                            type="button"
-                            className={`fs-btn-ctrl ${pickGoalMode ? 'active' : ''}`}
-                            disabled={!map?.available}
-                            onClick={() => setPickGoalMode((v) => !v)}
-                        >
-                            {pickGoalMode
-                                ? 'Click on Map...'
-                                : 'Pick Nav2 Goal'}
-                        </button>
+                        <div className="fs-estop-group">
+                            <button
+                                type="button"
+                                className="fs-btn-estop"
+                                disabled={controlBusy}
+                                onClick={() => {
+                                    releaseAllWasd()
+                                    void postRobotControl('estop', {
+                                        action: 'STOP',
+                                        reason: 'Operator dashboard E-STOP'
+                                    })
+                                }}
+                            >
+                                E-STOP
+                            </button>
 
-                        <button
-                            type="button"
-                            className="fs-btn-ctrl primary"
-                            disabled={!canDispatchGoal}
-                            onClick={() => {
-                                if (!goalTarget) return
-                                void postRobotControl('goal', {
-                                    x: goalTarget.x,
-                                    y: goalTarget.y,
-                                    yaw: (goalTarget.yawDeg * Math.PI) / 180,
-                                    command_type: 'NAVIGATE_AND_INSPECT'
-                                })
-                            }}
-                        >
-                            Send Nav2 Goal
-                        </button>
-
-                        <button
-                            type="button"
-                            className="fs-btn-ctrl"
-                            disabled={controlBusy || !robot?.is_online}
-                            onClick={() => void postRobotControl('cancel')}
-                        >
-                            Cancel Goal
-                        </button>
+                            {estopActive && (
+                                <button
+                                    type="button"
+                                    className="fs-btn-clear-estop"
+                                    disabled={controlBusy}
+                                    onClick={() =>
+                                        void postRobotControl('estop', {
+                                            action: 'CLEAR',
+                                            reason: 'Cleared by operator'
+                                        })
+                                    }
+                                >
+                                    Clear E-STOP
+                                </button>
+                            )}
+                        </div>
                     </div>
 
                     {estopActive && (
                         <div className="fs-estop-banner">
-                            E-STOP ACTIVE — Robot movement is locked (
+                            E-STOP ACTIVE — Both Auto Nav &amp; Manual WASD are locked (
                             {robot?.control?.estop_reason ?? 'Operator E-STOP'})
+                        </div>
+                    )}
+
+                    {robot?.collision?.active && (
+                        <div
+                            className={
+                                robot.collision.blocked
+                                    ? 'fs-estop-banner'
+                                    : 'fs-collision-warn-banner'
+                            }
+                        >
+                            COLLISION MONITOR {robot.collision.action}
+                            {robot.collision.polygon_name
+                                ? ` — Polygon: ${robot.collision.polygon_name}`
+                                : ''}
+                            {robot.collision.mode
+                                ? ` (mode: ${robot.collision.mode})`
+                                : ''}
+                        </div>
+                    )}
+
+                    {/* MODE 1: AUTO NAVIGATION TO SENSOR NODE & MAP GOAL */}
+                    {isAutoMode && (
+                        <>
+                            {nodes.length > 0 && (
+                                <div className="fs-robot-controls-row fs-node-nav-row">
+                                    <label className="fs-inline-field">
+                                        Target ESP32 Node
+                                        <select
+                                            className="fs-btn-ctrl"
+                                            value={navNodeId || nodes[0]?.node_id || ''}
+                                            onChange={(e) => setNavNodeId(e.target.value)}
+                                        >
+                                            {nodes.map((n) => {
+                                                const placed =
+                                                    n.map_x != null && n.map_y != null
+                                                return (
+                                                    <option key={n.node_id} value={n.node_id}>
+                                                        {n.node_id}{' '}
+                                                        {placed
+                                                            ? `(${n.map_x?.toFixed(1)}, ${n.map_y?.toFixed(1)})`
+                                                            : '(not on map)'}
+                                                    </option>
+                                                )
+                                            })}
+                                        </select>
+                                    </label>
+
+                                    <label className="fs-inline-field">
+                                        Standoff
+                                        <select
+                                            className="fs-btn-ctrl"
+                                            value={standoffM}
+                                            onChange={(e) =>
+                                                setStandoffM(Number(e.target.value))
+                                            }
+                                        >
+                                            <option value={0.6}>0.6 m</option>
+                                            <option value={0.8}>0.8 m</option>
+                                            <option value={1.0}>1.0 m</option>
+                                            <option value={1.2}>1.2 m</option>
+                                        </select>
+                                    </label>
+
+                                    <button
+                                        type="button"
+                                        className="fs-btn-ctrl primary"
+                                        disabled={!canNavigateToNode}
+                                        onClick={() => {
+                                            if (!selectedNavNode) return
+                                            void postRobotControl('navigate-to-node', {
+                                                node_id: selectedNavNode.node_id,
+                                                standoff_m: standoffM,
+                                                command_type: 'NAVIGATE_AND_INSPECT'
+                                            })
+                                        }}
+                                    >
+                                        Auto Navigate to Node
+                                    </button>
+                                </div>
+                            )}
+
+                            <div className="fs-robot-controls-row">
+                                <button
+                                    type="button"
+                                    className="fs-btn-ctrl"
+                                    disabled={controlBusy || !robot?.is_online}
+                                    onClick={() => void postRobotControl('inspect', {})}
+                                >
+                                    Inspect Here (LiDAR)
+                                </button>
+
+                                <button
+                                    type="button"
+                                    className={`fs-btn-ctrl ${pickGoalMode ? 'active' : ''}`}
+                                    disabled={!map?.available}
+                                    onClick={() => {
+                                        setPlaceNodeMode(false)
+                                        setPickInitialPoseMode(false)
+                                        setPickWaypointMode(false)
+                                        setPickGoalMode((v) => !v)
+                                    }}
+                                >
+                                    {pickGoalMode
+                                        ? 'Click on Map...'
+                                        : 'Pick Custom Goal'}
+                                </button>
+
+                                <button
+                                    type="button"
+                                    className="fs-btn-ctrl primary"
+                                    disabled={!canDispatchGoal}
+                                    onClick={() => {
+                                        if (!goalTarget) return
+                                        void postRobotControl('goal', {
+                                            x: goalTarget.x,
+                                            y: goalTarget.y,
+                                            yaw: (goalTarget.yawDeg * Math.PI) / 180,
+                                            command_type: 'NAVIGATE_AND_INSPECT'
+                                        })
+                                    }}
+                                >
+                                    Send Custom Goal
+                                </button>
+
+                                <button
+                                    type="button"
+                                    className={`fs-btn-ctrl ${pickWaypointMode ? 'active' : ''}`}
+                                    disabled={!map?.available}
+                                    onClick={() => {
+                                        setPickGoalMode(false)
+                                        setPlaceNodeMode(false)
+                                        setPickInitialPoseMode(false)
+                                        setPickWaypointMode((v) => !v)
+                                    }}
+                                >
+                                    {pickWaypointMode
+                                        ? `Adding Waypoints (${waypoints.length})...`
+                                        : `Add Waypoints (${waypoints.length})`}
+                                </button>
+
+                                <button
+                                    type="button"
+                                    className="fs-btn-ctrl"
+                                    disabled={controlBusy || !robot?.is_online}
+                                    onClick={() => void postRobotControl('cancel')}
+                                >
+                                    Cancel Goal
+                                </button>
+
+                                <button
+                                    type="button"
+                                    className={`fs-btn-ctrl ${pickInitialPoseMode ? 'active' : ''}`}
+                                    disabled={!map?.available}
+                                    onClick={() => {
+                                        setPickGoalMode(false)
+                                        setPlaceNodeMode(false)
+                                        setPickWaypointMode(false)
+                                        setPickInitialPoseMode((v) => !v)
+                                    }}
+                                >
+                                    {pickInitialPoseMode
+                                        ? 'Click Map for AMCL Init...'
+                                        : 'Set Initial Pose'}
+                                </button>
+
+                                <button
+                                    type="button"
+                                    className="fs-btn-ctrl"
+                                    disabled={controlBusy || !robot?.is_online}
+                                    onClick={() =>
+                                        void postRobotControl('global-localization')
+                                    }
+                                >
+                                    Global Localization
+                                </button>
+
+                                {nodes.length > 0 && map?.available && (
+                                    <>
+                                        <select
+                                            className="fs-btn-ctrl"
+                                            value={placeNodeId || nodes[0]?.node_id || ''}
+                                            onChange={(e) => setPlaceNodeId(e.target.value)}
+                                        >
+                                            {nodes.map((n) => (
+                                                <option key={n.node_id} value={n.node_id}>
+                                                    {n.node_id}
+                                                </option>
+                                            ))}
+                                        </select>
+
+                                        <button
+                                            type="button"
+                                            className={`fs-btn-ctrl ${placeNodeMode ? 'active' : ''}`}
+                                            disabled={controlBusy}
+                                            onClick={() => {
+                                                setPickGoalMode(false)
+                                                setPickInitialPoseMode(false)
+                                                setPickWaypointMode(false)
+                                                setPlaceNodeMode((v) => !v)
+                                            }}
+                                        >
+                                            {placeNodeMode
+                                                ? 'Click Map to Place ESP32...'
+                                                : 'Place ESP32 on Map'}
+                                        </button>
+                                    </>
+                                )}
+                            </div>
+
+                            {initialPoseTarget && (
+                                <div className="fs-goal-preview">
+                                    <span>
+                                        AMCL Initial Pose:{' '}
+                                        <strong>
+                                            x={initialPoseTarget.x.toFixed(2)}m, y=
+                                            {initialPoseTarget.y.toFixed(2)}m
+                                        </strong>
+                                    </span>
+                                    <label>
+                                        Yaw (°):
+                                        <input
+                                            type="number"
+                                            min={-180}
+                                            max={180}
+                                            step={15}
+                                            value={initialPoseTarget.yawDeg}
+                                            onChange={(e) =>
+                                                setInitialPoseTarget((prev) =>
+                                                    prev
+                                                        ? {
+                                                            ...prev,
+                                                            yawDeg: Number(e.target.value) || 0
+                                                        }
+                                                        : null
+                                                )
+                                            }
+                                        />
+                                    </label>
+                                    <button
+                                        type="button"
+                                        className="fs-btn-ctrl primary"
+                                        disabled={!canApplyInitialPose}
+                                        onClick={() => {
+                                            void postRobotControl('initial-pose', {
+                                                x: initialPoseTarget.x,
+                                                y: initialPoseTarget.y,
+                                                yaw:
+                                                    (initialPoseTarget.yawDeg * Math.PI) /
+                                                    180
+                                            })
+                                        }}
+                                    >
+                                        Apply Initial Pose
+                                    </button>
+                                    <button
+                                        type="button"
+                                        className="fs-btn-ctrl"
+                                        onClick={() => setInitialPoseTarget(null)}
+                                    >
+                                        Clear
+                                    </button>
+                                </div>
+                            )}
+
+                            {waypoints.length > 0 && (
+                                <div className="fs-goal-preview">
+                                    <span>
+                                        Waypoints Patrol:{' '}
+                                        <strong>{waypoints.length} points</strong>
+                                    </span>
+                                    <label>
+                                        Loops:
+                                        <input
+                                            type="number"
+                                            min={0}
+                                            max={10}
+                                            step={1}
+                                            value={waypointLoops}
+                                            onChange={(e) =>
+                                                setWaypointLoops(
+                                                    Math.max(
+                                                        0,
+                                                        Math.min(10, Number(e.target.value) || 0)
+                                                    )
+                                                )
+                                            }
+                                        />
+                                    </label>
+                                    <button
+                                        type="button"
+                                        className="fs-btn-ctrl primary"
+                                        disabled={!canSendWaypoints}
+                                        onClick={() => {
+                                            setPickWaypointMode(false)
+                                            void postRobotControl('waypoints', {
+                                                waypoints: waypoints.map((wp) => ({
+                                                    x: wp.x,
+                                                    y: wp.y,
+                                                    yaw: (wp.yawDeg * Math.PI) / 180
+                                                })),
+                                                loops: waypointLoops
+                                            })
+                                        }}
+                                    >
+                                        Start Waypoints
+                                    </button>
+                                    <button
+                                        type="button"
+                                        className="fs-btn-ctrl"
+                                        onClick={() =>
+                                            setWaypoints((prev) => prev.slice(0, -1))
+                                        }
+                                    >
+                                        Undo
+                                    </button>
+                                    <button
+                                        type="button"
+                                        className="fs-btn-ctrl"
+                                        onClick={() => {
+                                            setPickWaypointMode(false)
+                                            setWaypoints([])
+                                        }}
+                                    >
+                                        Clear Waypoints
+                                    </button>
+                                </div>
+                            )}
+                        </>
+                    )}
+
+                    {/* MODE 2: SPECIAL MANUAL WASD TELEOP */}
+                    {isManualMode && (
+                        <div className="fs-wasd-panel">
+                            <div className="fs-wasd-pad" aria-label="WASD manual teleop controls">
+                                <div className="fs-wasd-row">
+                                    <button
+                                        type="button"
+                                        className={`fs-wasd-key ${activeKeys.includes('W') ? 'pressed' : ''}`}
+                                        disabled={!canDriveWasd}
+                                        onPointerDown={(e) => {
+                                            e.preventDefault()
+                                            pressWasdKey('W', true)
+                                        }}
+                                        onPointerUp={() => releaseWasdKey('W')}
+                                        onPointerLeave={() => releaseWasdKey('W')}
+                                        onPointerCancel={() => releaseWasdKey('W')}
+                                        onMouseUp={() => releaseWasdKey('W')}
+                                        onTouchEnd={(e) => {
+                                            e.preventDefault()
+                                            releaseWasdKey('W')
+                                        }}
+                                        onTouchCancel={() => releaseWasdKey('W')}
+                                        onContextMenu={(e) => e.preventDefault()}
+                                    >
+                                        W
+                                    </button>
+                                </div>
+                                <div className="fs-wasd-row">
+                                    <button
+                                        type="button"
+                                        className={`fs-wasd-key ${activeKeys.includes('A') ? 'pressed' : ''}`}
+                                        disabled={!canDriveWasd}
+                                        onPointerDown={(e) => {
+                                            e.preventDefault()
+                                            pressWasdKey('A', true)
+                                        }}
+                                        onPointerUp={() => releaseWasdKey('A')}
+                                        onPointerLeave={() => releaseWasdKey('A')}
+                                        onPointerCancel={() => releaseWasdKey('A')}
+                                        onMouseUp={() => releaseWasdKey('A')}
+                                        onTouchEnd={(e) => {
+                                            e.preventDefault()
+                                            releaseWasdKey('A')
+                                        }}
+                                        onTouchCancel={() => releaseWasdKey('A')}
+                                        onContextMenu={(e) => e.preventDefault()}
+                                    >
+                                        A
+                                    </button>
+                                    <button
+                                        type="button"
+                                        className={`fs-wasd-key ${activeKeys.includes('S') ? 'pressed' : ''}`}
+                                        disabled={!canDriveWasd}
+                                        onPointerDown={(e) => {
+                                            e.preventDefault()
+                                            pressWasdKey('S', true)
+                                        }}
+                                        onPointerUp={() => releaseWasdKey('S')}
+                                        onPointerLeave={() => releaseWasdKey('S')}
+                                        onPointerCancel={() => releaseWasdKey('S')}
+                                        onMouseUp={() => releaseWasdKey('S')}
+                                        onTouchEnd={(e) => {
+                                            e.preventDefault()
+                                            releaseWasdKey('S')
+                                        }}
+                                        onTouchCancel={() => releaseWasdKey('S')}
+                                        onContextMenu={(e) => e.preventDefault()}
+                                    >
+                                        S
+                                    </button>
+                                    <button
+                                        type="button"
+                                        className={`fs-wasd-key ${activeKeys.includes('D') ? 'pressed' : ''}`}
+                                        disabled={!canDriveWasd}
+                                        onPointerDown={(e) => {
+                                            e.preventDefault()
+                                            pressWasdKey('D', true)
+                                        }}
+                                        onPointerUp={() => releaseWasdKey('D')}
+                                        onPointerLeave={() => releaseWasdKey('D')}
+                                        onPointerCancel={() => releaseWasdKey('D')}
+                                        onMouseUp={() => releaseWasdKey('D')}
+                                        onTouchEnd={(e) => {
+                                            e.preventDefault()
+                                            releaseWasdKey('D')
+                                        }}
+                                        onTouchCancel={() => releaseWasdKey('D')}
+                                        onContextMenu={(e) => e.preventDefault()}
+                                    >
+                                        D
+                                    </button>
+                                </div>
+                            </div>
+
+                            <div className="fs-wasd-info">
+                                <div className="fs-robot-controls-row">
+                                    <label className="fs-inline-field">
+                                        Speed
+                                        <select
+                                            className="fs-btn-ctrl"
+                                            value={speedScale}
+                                            onChange={(e) =>
+                                                setSpeedScale(Number(e.target.value))
+                                            }
+                                        >
+                                            <option value={0.5}>Slow (50% · 0.10 m/s · 0.63 rad/s)</option>
+                                            <option value={0.75}>Normal (75% · 0.15 m/s · 0.94 rad/s)</option>
+                                            <option value={1.0}>Max (100% · 0.20 m/s · 1.25 rad/s)</option>
+                                        </select>
+                                    </label>
+
+                                    <button
+                                        type="button"
+                                        className="fs-btn-ctrl"
+                                        onClick={releaseAllWasd}
+                                    >
+                                        STOP (Space)
+                                    </button>
+
+                                    <button
+                                        type="button"
+                                        className="fs-btn-ctrl"
+                                        disabled={controlBusy || !robot?.is_online}
+                                        onClick={() => void postRobotControl('inspect', {})}
+                                    >
+                                        Inspect Here (LiDAR)
+                                    </button>
+                                </div>
+
+                                <p className="muted fs-ctrl-msg">
+                                    Hold keyboard <strong>W / A / S / D</strong> (or buttons) to drive ·
+                                    Release or press <strong>Space</strong> to stop immediately
+                                    (direct /cmd_vel · 220–320 ms TTL · Active keys:{' '}
+                                    <strong>
+                                        {activeKeys.length ? activeKeys.join('+') : 'IDLE'}
+                                    </strong>
+                                    ).
+                                </p>
+                            </div>
                         </div>
                     )}
 
@@ -791,6 +1925,23 @@ export default function RobotMap({
                                     {robot.control.last_command.edge_state ?? 'UNKNOWN'})
                                 </span>
                             )}
+                            {robot.control.last_command.waypoint_total != null && (
+                                <span className="fs-robot-badge online">
+                                    Waypoints:{' '}
+                                    {robot.control.last_command.waypoint_index != null
+                                        ? `${robot.control.last_command.waypoint_index + 1}/${robot.control.last_command.waypoint_total}`
+                                        : `${robot.control.last_command.waypoint_total} total`}
+                                </span>
+                            )}
+                            {robot.control.last_command.missed_waypoints &&
+                                robot.control.last_command.missed_waypoints.length > 0 && (
+                                    <span className="fs-robot-badge pose-stale">
+                                        Missed: #
+                                        {robot.control.last_command.missed_waypoints
+                                            .map((i) => i + 1)
+                                            .join(', #')}
+                                    </span>
+                                )}
                         </div>
                     )}
 
@@ -800,6 +1951,8 @@ export default function RobotMap({
 
                     {controlError && (
                         <div className="error">{controlError}</div>
+                    )}
+                    </>
                     )}
                 </div>
             </div>
@@ -864,7 +2017,7 @@ export default function RobotMap({
                             <button
                                 type="button"
                                 onClick={() =>
-                                    setZoom((v) => Math.min(300, v + 25))
+                                    setZoom((v) => Math.min(400, v + 25))
                                 }
                             >
                                 +
@@ -874,7 +2027,7 @@ export default function RobotMap({
                                 type="button"
                                 onClick={() => setZoom(100)}
                             >
-                                Reset
+                                Fit
                             </button>
 
                             <button
@@ -889,14 +2042,21 @@ export default function RobotMap({
                     <div className="fs-map-viewport">
                         <div
                             className="fs-map-canvas"
-                            style={{ width: `${zoom}%` }}
+                            style={{ width: canvasWidthStyle }}
                         >
                             <svg
                                 viewBox={`0 0 ${map.width} ${map.height}`}
                                 role="img"
                                 aria-label="FIRE SCOUT occupancy map"
-                                className={pickGoalMode ? 'fs-map-picking' : undefined}
-                                onClick={handleMapClick}
+                                className={
+                                    pickGoalMode ||
+                                    placeNodeMode ||
+                                    pickInitialPoseMode ||
+                                    pickWaypointMode
+                                        ? 'fs-map-picking'
+                                        : undefined
+                                }
+                                onClick={(e) => void handleMapClick(e)}
                             >
                                 <image
                                     href={`${map.image_url}?v=${encodeURIComponent(map.updated_at)}`}
@@ -934,22 +2094,108 @@ export default function RobotMap({
                                                     : '#f97316'
                                             }
                                             stroke="#ffffff"
-                                            strokeWidth={markerRadius * 0.3}
+                                            strokeWidth={Math.max(0.25, markerRadius * 0.25)}
                                         />
 
                                         <text
-                                            x={x + markerRadius * 1.5}
-                                            y={y - markerRadius}
+                                            x={x + markerRadius * 1.4}
+                                            y={y - markerRadius * 0.5}
                                             fill="#38bdf8"
-                                            fontSize={markerRadius * 2}
+                                            fontSize={labelFontSize}
                                             stroke="#0b1220"
-                                            strokeWidth="2"
+                                            strokeWidth={labelStrokeWidth}
                                             paintOrder="stroke"
                                         >
                                             {node.node_id}
                                         </text>
                                     </g>
                                 ))}
+
+                                {/* AMCL INITIAL POSE PIN */}
+                                {initialPosePixel && initialPoseTarget && (
+                                    <g
+                                        transform={`translate(${initialPosePixel.x}, ${initialPosePixel.y})`}
+                                    >
+                                        <circle
+                                            cx={0}
+                                            cy={0}
+                                            r={Math.max(1.2, robotWidPx * 0.45)}
+                                            fill="rgba(250, 204, 21, 0.25)"
+                                            stroke="#facc15"
+                                            strokeWidth={Math.max(0.25, robotWidPx * 0.08)}
+                                        />
+                                        <g
+                                            transform={`rotate(${worldYawToSvgDeg(
+                                                (initialPoseTarget.yawDeg * Math.PI) / 180,
+                                                map.origin[2]
+                                            )})`}
+                                        >
+                                            <line
+                                                x1={0}
+                                                y1={0}
+                                                x2={Math.max(2.0, robotLenPx * 0.65)}
+                                                y2={0}
+                                                stroke="#facc15"
+                                                strokeWidth={Math.max(0.25, robotWidPx * 0.09)}
+                                                strokeLinecap="round"
+                                            />
+                                        </g>
+                                        <text
+                                            x={Math.max(1.8, robotLenPx * 0.6)}
+                                            y={labelFontSize * 0.35}
+                                            fill="#facc15"
+                                            fontSize={labelFontSize}
+                                            stroke="#0b1220"
+                                            strokeWidth={labelStrokeWidth}
+                                            paintOrder="stroke"
+                                        >
+                                            INIT
+                                        </text>
+                                    </g>
+                                )}
+
+                                {/* MULTI-WAYPOINT PATROL PATH */}
+                                {waypointPixels.length > 0 && (
+                                    <g aria-label="Waypoints patrol path">
+                                        {waypointPixels.length > 1 && (
+                                            <polyline
+                                                fill="none"
+                                                stroke="#a855f7"
+                                                strokeWidth={Math.max(0.3, robotWidPx * 0.09)}
+                                                strokeDasharray={`${Math.max(0.8, robotWidPx * 0.22)} ${Math.max(0.5, robotWidPx * 0.14)}`}
+                                                points={waypointPixels
+                                                    .map((p) => `${p.x},${p.y}`)
+                                                    .join(' ')}
+                                            />
+                                        )}
+                                        {waypointPixels.map((p, idx) => (
+                                            <g
+                                                key={`${p.x}-${p.y}-${idx}`}
+                                                transform={`translate(${p.x}, ${p.y})`}
+                                            >
+                                                <circle
+                                                    cx={0}
+                                                    cy={0}
+                                                    r={Math.max(1.0, markerRadius * 0.85)}
+                                                    fill="#9333ea"
+                                                    stroke="#ffffff"
+                                                    strokeWidth={Math.max(0.2, markerRadius * 0.2)}
+                                                />
+                                                <text
+                                                    x={Math.max(1.2, markerRadius * 1.1)}
+                                                    y={labelFontSize * 0.35}
+                                                    fill="#d8b4fe"
+                                                    fontSize={labelFontSize}
+                                                    stroke="#0b1220"
+                                                    strokeWidth={labelStrokeWidth}
+                                                    paintOrder="stroke"
+                                                >
+                                                    W{idx + 1}
+                                                </text>
+                                            </g>
+                                        ))}
+                                    </g>
+                                )}
 
                                 {/* SELECTED NAV2 GOAL PIN */}
                                 {goalPixel && goalTarget && (
@@ -959,10 +2205,10 @@ export default function RobotMap({
                                         <circle
                                             cx={0}
                                             cy={0}
-                                            r={markerRadius * 1.6}
+                                            r={Math.max(1.2, robotWidPx * 0.45)}
                                             fill="rgba(56, 189, 248, 0.25)"
                                             stroke="#38bdf8"
-                                            strokeWidth={markerRadius * 0.35}
+                                            strokeWidth={Math.max(0.25, robotWidPx * 0.08)}
                                         />
                                         <g
                                             transform={`rotate(${worldYawToSvgDeg(
@@ -973,20 +2219,20 @@ export default function RobotMap({
                                             <line
                                                 x1={0}
                                                 y1={0}
-                                                x2={markerRadius * 2.4}
+                                                x2={Math.max(2.0, robotLenPx * 0.65)}
                                                 y2={0}
                                                 stroke="#38bdf8"
-                                                strokeWidth={markerRadius * 0.35}
+                                                strokeWidth={Math.max(0.25, robotWidPx * 0.09)}
                                                 strokeLinecap="round"
                                             />
                                         </g>
                                         <text
-                                            x={markerRadius * 2}
-                                            y={markerRadius * 0.5}
+                                            x={Math.max(1.8, robotLenPx * 0.6)}
+                                            y={labelFontSize * 0.35}
                                             fill="#38bdf8"
-                                            fontSize={markerRadius * 1.9}
+                                            fontSize={labelFontSize}
                                             stroke="#0b1220"
-                                            strokeWidth="2"
+                                            strokeWidth={labelStrokeWidth}
                                             paintOrder="stroke"
                                         >
                                             GOAL
@@ -994,7 +2240,7 @@ export default function RobotMap({
                                     </g>
                                 )}
 
-                                {/* CP8-C: REAL ROBOT LIVE / STALE POSE MARKER */}
+                                {/* CP8-C: REAL ROBOT TRUE-SCALE FOOTPRINT (30 cm x 26 cm) */}
                                 {showRealRobotMarker && robot && robotAlignment && (
                                     <g
                                         transform={`translate(${robotAlignment.pixel.x}, ${robotAlignment.pixel.y})`}
@@ -1003,33 +2249,37 @@ export default function RobotMap({
                                             <circle
                                                 cx={0}
                                                 cy={0}
-                                                r={markerRadius * 2.3}
+                                                r={Math.max(robotLenPx, robotWidPx) * 0.72}
                                                 fill="none"
                                                 stroke="#f59e0b"
-                                                strokeWidth={markerRadius * 0.3}
-                                                strokeDasharray={`${markerRadius * 0.8} ${markerRadius * 0.5}`}
+                                                strokeWidth={Math.max(0.25, robotWidPx * 0.08)}
+                                                strokeDasharray={`${robotWidPx * 0.25} ${robotWidPx * 0.18}`}
                                             />
                                         )}
 
                                         <g transform={`rotate(${robotAlignment.svgAngleDeg})`}>
+                                            {/* Forward heading indicator ray (+15 cm ahead of front bumper) */}
                                             <line
-                                                x1={0}
+                                                x1={robotLenPx * 0.5}
                                                 y1={0}
-                                                x2={markerRadius * 2.8}
+                                                x2={robotLenPx * 0.5 + 0.15 / resolution}
                                                 y2={0}
                                                 stroke={
                                                     robot.pose_status === 'fresh'
                                                         ? '#34d399'
                                                         : '#fbbf24'
                                                 }
-                                                strokeWidth={markerRadius * 0.35}
+                                                strokeWidth={Math.max(0.25, robotWidPx * 0.09)}
                                                 strokeLinecap="round"
                                             />
 
-                                            <circle
-                                                cx={0}
-                                                cy={0}
-                                                r={markerRadius * 1.6}
+                                            {/* True-scale chassis: 0.30 m length (+X) x 0.26 m width (Y) */}
+                                            <rect
+                                                x={-robotLenPx / 2}
+                                                y={-robotWidPx / 2}
+                                                width={robotLenPx}
+                                                height={robotWidPx}
+                                                rx={robotWidPx * 0.18}
                                                 fill={
                                                     robot.pose_status === 'fresh'
                                                         ? '#059669'
@@ -1037,19 +2287,20 @@ export default function RobotMap({
                                                 }
                                                 fillOpacity={
                                                     robot.pose_status === 'fresh'
-                                                        ? 0.95
-                                                        : 0.78
+                                                        ? 0.92
+                                                        : 0.75
                                                 }
                                                 stroke="#ffffff"
-                                                strokeWidth={markerRadius * 0.32}
+                                                strokeWidth={Math.max(0.25, robotWidPx * 0.08)}
                                             />
 
+                                            {/* Direction chevron inside chassis pointing +X */}
                                             <path
                                                 d={`
-                                                    M ${markerRadius * 1.25} 0
-                                                    L ${-markerRadius * 0.75} ${-markerRadius * 0.7}
-                                                    L ${-markerRadius * 0.45} 0
-                                                    L ${-markerRadius * 0.75} ${markerRadius * 0.7}
+                                                    M ${robotLenPx * 0.34} 0
+                                                    L ${-robotLenPx * 0.22} ${-robotWidPx * 0.28}
+                                                    L ${-robotLenPx * 0.08} 0
+                                                    L ${-robotLenPx * 0.22} ${robotWidPx * 0.28}
                                                     Z
                                                 `}
                                                 fill="#ffffff"
@@ -1057,16 +2308,16 @@ export default function RobotMap({
                                         </g>
 
                                         <text
-                                            x={markerRadius * 2.2}
-                                            y={-markerRadius * 0.6}
+                                            x={robotLenPx * 0.7}
+                                            y={-robotWidPx * 0.45}
                                             fill={
                                                 robot.pose_status === 'fresh'
                                                     ? '#34d399'
                                                     : '#fbbf24'
                                             }
-                                            fontSize={markerRadius * 2}
+                                            fontSize={labelFontSize}
                                             stroke="#0b1220"
-                                            strokeWidth="2"
+                                            strokeWidth={labelStrokeWidth}
                                             paintOrder="stroke"
                                         >
                                             {robot.robot_id} ({robot.pose_status === 'fresh' ? 'LIVE' : 'STALE'})
@@ -1076,35 +2327,26 @@ export default function RobotMap({
 
                                 {/* SIMULATED ROBOT - DEMO MAP ONLY (WHEN NO FRESH LIVE POSE) */}
                                 {showDemoRobotMarker && (
-                                    <g>
-                                        <circle
-                                            cx={map.width * 0.5}
-                                            cy={map.height * 0.7}
-                                            r={markerRadius * 1.7}
+                                    <g
+                                        transform={`translate(${map.width * 0.5}, ${map.height * 0.7})`}
+                                    >
+                                        <rect
+                                            x={-robotLenPx / 2}
+                                            y={-robotWidPx / 2}
+                                            width={robotLenPx}
+                                            height={robotWidPx}
+                                            rx={robotWidPx * 0.18}
                                             fill="#2563eb"
                                             stroke="#ffffff"
-                                            strokeWidth={markerRadius * 0.35}
+                                            strokeWidth={Math.max(0.25, robotWidPx * 0.08)}
                                         />
-
-                                        <path
-                                            d={`
-                                                M ${map.width * 0.5}
-                                                ${map.height * 0.7 - markerRadius}
-                                                l ${markerRadius * 0.6}
-                                                ${markerRadius * 1.5}
-                                                l ${-markerRadius * 1.2} 0
-                                                Z
-                                            `}
-                                            fill="#ffffff"
-                                        />
-
                                         <text
-                                            x={map.width * 0.5 + markerRadius * 2}
-                                            y={map.height * 0.7}
+                                            x={robotLenPx * 0.7}
+                                            y={labelFontSize * 0.35}
                                             fill="#60a5fa"
-                                            fontSize={markerRadius * 2}
+                                            fontSize={labelFontSize}
                                             stroke="#0b1220"
-                                            strokeWidth="2"
+                                            strokeWidth={labelStrokeWidth}
                                             paintOrder="stroke"
                                         >
                                             ROBOT (DEMO)

@@ -13,12 +13,14 @@ from fastapi import HTTPException
 from backend.robot_mqtt_consumer import init_db, save_message
 from backend.routes import robots
 from scripts.pi_robot_bridge import (
+    build_collision_payload,
     build_command_ack_payload,
     build_heartbeat_payload,
     build_pose_payload,
     build_status_payload,
     classify_clearance_m,
     estimate_corridor_clearance_m,
+    parse_teleop_payload,
 )
 
 
@@ -33,6 +35,7 @@ class TestRobotControlAndClearance(unittest.TestCase):
         init_db(self.db_path)
         self.prev_env = os.environ.get("ROBOT_LIVE_DB_PATH")
         os.environ["ROBOT_LIVE_DB_PATH"] = str(self.db_path)
+        robots._TELEOP_CLIENT_STATE.clear()
 
     def tearDown(self):
         if self.prev_env is None:
@@ -169,6 +172,316 @@ class TestRobotControlAndClearance(unittest.TestCase):
         self.assertEqual(last_cmd["status"], "SUCCEEDED")
         self.assertAlmostEqual(last_cmd["clearance_m"], 0.42)
         self.assertEqual(last_cmd["edge_state"], "BLOCKED")
+
+    @patch("backend.routes.robots.publish_robot_mqtt")
+    def test_mode_switch_and_wasd_teleop_interlocks(self, mock_pub):
+        self._seed_online_fresh_robot()
+
+        # Default mode is AUTO_NODE_NAV -> non-stop WASD teleop must be rejected (409)
+        with self.assertRaises(HTTPException) as ctx:
+            robots.send_robot_teleop(
+                "robot01",
+                robots.TeleopInput(keys=["W"], speed_scale=0.75, ttl_ms=450),
+                fake_request(),
+            )
+        self.assertEqual(ctx.exception.status_code, 409)
+
+        # Switch to MANUAL_WASD -> cancels Nav2 and unlocks WASD
+        mode_res = robots.set_robot_mode(
+            "robot01",
+            robots.ModeInput(mode="MANUAL_WASD"),
+            fake_request(),
+        )
+        self.assertEqual(mode_res["control_mode"], "MANUAL_WASD")
+
+        # Now Nav2 goal must be blocked by mode interlock (409)
+        with self.assertRaises(HTTPException) as ctx_goal:
+            robots.send_robot_goal(
+                "robot01",
+                robots.GoalInput(x=1.0, y=0.5, yaw=0.0),
+                fake_request(),
+            )
+        self.assertEqual(ctx_goal.exception.status_code, 409)
+
+        # WASD teleop now succeeds and matches pi_robot_bridge.parse_teleop_payload
+        mock_pub.reset_mock()
+        teleop_res = robots.send_robot_teleop(
+            "robot01",
+            robots.TeleopInput(keys=["W", "A"], speed_scale=0.5, ttl_ms=450),
+            fake_request(),
+        )
+        self.assertFalse(teleop_res["stopped"])
+        self.assertEqual(teleop_res["keys"], ["W", "A"])
+
+        topic, payload = mock_pub.call_args.args[:2]
+        self.assertEqual(topic, "firescout/robot/robot01/teleop")
+        parsed = parse_teleop_payload(payload, expected_robot_id="robot01")
+        self.assertIsNotNone(parsed)
+        lin, ang, ttl = parsed
+        self.assertAlmostEqual(lin, 0.10, places=3)
+        self.assertAlmostEqual(ang, 0.625, places=3)
+        self.assertAlmostEqual(ttl, 0.45, places=2)
+
+        # Engage E-STOP -> WASD teleop must be blocked immediately (409)
+        robots.trigger_estop(
+            "robot01",
+            robots.EstopInput(action="STOP", reason="Test E-STOP"),
+            fake_request(),
+        )
+        with self.assertRaises(HTTPException) as ctx_estop:
+            robots.send_robot_teleop(
+                "robot01",
+                robots.TeleopInput(keys=["W"]),
+                fake_request(),
+            )
+        self.assertEqual(ctx_estop.exception.status_code, 409)
+
+    @patch("backend.routes.robots.get_sensor_node_for_nav")
+    @patch("backend.routes.robots.publish_robot_mqtt")
+    def test_auto_navigate_to_node_computes_standoff(self, mock_pub, mock_node):
+        self._seed_online_fresh_robot()  # robot at (0.5, 0.5)
+
+        # Node at (2.5, 0.5) -> 2.0m east; with 0.8m standoff -> target (1.7, 0.5, yaw=0)
+        mock_node.return_value = {
+            "node_id": "firescout_node_01",
+            "map_id": "live_robot01",
+            "map_x": 2.5,
+            "map_y": 0.5,
+            "map_frame": "map",
+        }
+        res = robots.navigate_robot_to_node(
+            "robot01",
+            robots.NavigateToNodeInput(node_id="firescout_node_01", standoff_m=0.8),
+            fake_request(),
+        )
+        self.assertEqual(res["status"], "DISPATCHED")
+        self.assertAlmostEqual(res["target_pose"]["x"], 1.7, places=3)
+        self.assertAlmostEqual(res["target_pose"]["y"], 0.5, places=3)
+        self.assertAlmostEqual(res["target_pose"]["yaw"], 0.0, places=3)
+        self.assertAlmostEqual(res["travel_distance_m"], 1.2, places=3)
+
+        # Unplaced node -> 422
+        mock_node.return_value = {
+            "node_id": "firescout_node_02",
+            "map_id": None,
+            "map_x": None,
+            "map_y": None,
+            "map_frame": "map",
+        }
+        with self.assertRaises(HTTPException) as ctx:
+            robots.navigate_robot_to_node(
+                "robot01",
+                robots.NavigateToNodeInput(node_id="firescout_node_02"),
+                fake_request(),
+            )
+        self.assertEqual(ctx.exception.status_code, 422)
+
+    def test_collision_monitor_event_heartbeat_and_offline_reset(self):
+        self._seed_online_fresh_robot()
+
+        # 1. Collision STOP event from Pi
+        save_message(
+            "collision",
+            build_collision_payload(
+                robot_id="robot01",
+                action_type=1,
+                polygon_name="PolygonStop",
+                mode="teleop",
+                collision_monitor_active=True,
+            ),
+            db_path=self.db_path,
+        )
+        c1 = robots.get_robot("robot01")["collision"]
+        self.assertTrue(c1["monitor_active"])
+        self.assertTrue(c1["blocked"])
+        self.assertTrue(c1["active"])
+        self.assertEqual(c1["action"], "STOP")
+        self.assertEqual(c1["polygon_name"], "PolygonStop")
+        self.assertEqual(c1["mode"], "teleop")
+
+        # 2. Heartbeat clears collision when area is clear
+        save_message(
+            "heartbeat",
+            build_heartbeat_payload(
+                robot_id="robot01",
+                tf_available=True,
+                collision_blocked=False,
+                collision_action="CLEAR",
+                collision_polygon="",
+                collision_monitor_active=True,
+            ),
+            db_path=self.db_path,
+        )
+        c2 = robots.get_robot("robot01")["collision"]
+        self.assertTrue(c2["monitor_active"])
+        self.assertFalse(c2["blocked"])
+        self.assertFalse(c2["active"])
+        self.assertEqual(c2["action"], "CLEAR")
+
+        # 3. Robot goes OFFLINE -> collision state becomes stale & inactive
+        save_message(
+            "status",
+            build_status_payload("robot01", "OFFLINE"),
+            db_path=self.db_path,
+        )
+        c3 = robots.get_robot("robot01")["collision"]
+        self.assertTrue(c3["stale"])
+        self.assertFalse(c3["monitor_active"])
+        self.assertFalse(c3["blocked"])
+
+    @patch("backend.routes.robots.publish_robot_mqtt")
+    def test_initial_pose_global_loc_and_waypoints_with_progress_ack(self, mock_pub):
+        self._seed_online_fresh_robot()
+
+        # 1. SET_INITIAL_POSE
+        init_res = robots.set_robot_initial_pose(
+            "robot01",
+            robots.InitialPoseInput(x=0.2, y=-0.3, yaw=1.57),
+            fake_request(),
+        )
+        self.assertEqual(init_res["status"], "DISPATCHED")
+        topic, payload = mock_pub.call_args.args[:2]
+        self.assertEqual(topic, "firescout/robot/robot01/command")
+        self.assertEqual(payload["command_type"], "SET_INITIAL_POSE")
+        self.assertAlmostEqual(payload["pose"]["x"], 0.2)
+
+        # 2. GLOBAL_LOCALIZATION
+        gloc_res = robots.trigger_global_localization("robot01", fake_request())
+        self.assertEqual(gloc_res["status"], "DISPATCHED")
+        self.assertEqual(
+            mock_pub.call_args.args[1]["command_type"], "GLOBAL_LOCALIZATION"
+        )
+
+        # 3. NAVIGATE_WAYPOINTS
+        wps_res = robots.send_robot_waypoints(
+            "robot01",
+            robots.WaypointsInput(
+                waypoints=[
+                    robots.WaypointPose(x=1.0, y=0.5, yaw=0.0),
+                    robots.WaypointPose(x=2.0, y=1.0, yaw=0.7),
+                ],
+                loops=1,
+            ),
+            fake_request(),
+        )
+        self.assertEqual(wps_res["status"], "DISPATCHED")
+        self.assertEqual(wps_res["waypoint_total"], 2)
+        self.assertEqual(
+            mock_pub.call_args.args[1]["command_type"], "NAVIGATE_WAYPOINTS"
+        )
+        self.assertEqual(mock_pub.call_args.args[1]["number_of_loops"], 1)
+
+        # 4. IN_PROGRESS & SUCCEEDED waypoint ACK ingestion
+        save_message(
+            "command_ack",
+            build_command_ack_payload(
+                robot_id="robot01",
+                command_id=wps_res["command_id"],
+                status="IN_PROGRESS",
+                detail="Navigating to waypoint 2/2",
+                estop_active=False,
+                waypoint_index=1,
+                waypoint_total=2,
+            ),
+            db_path=self.db_path,
+        )
+        last_cmd = robots.get_robot("robot01")["control"]["last_command"]
+        self.assertEqual(last_cmd["status"], "IN_PROGRESS")
+        self.assertEqual(last_cmd["waypoint_index"], 1)
+        self.assertEqual(last_cmd["waypoint_total"], 2)
+
+        save_message(
+            "command_ack",
+            build_command_ack_payload(
+                robot_id="robot01",
+                command_id=wps_res["command_id"],
+                status="SUCCEEDED",
+                detail="Finished 2 waypoints (missed indices: [1])",
+                estop_active=False,
+                waypoint_total=2,
+                missed_waypoints=[1],
+            ),
+            db_path=self.db_path,
+        )
+        done_cmd = robots.get_robot("robot01")["control"]["last_command"]
+        self.assertEqual(done_cmd["status"], "SUCCEEDED")
+        self.assertEqual(done_cmd["missed_waypoints"], [1])
+
+    @patch("backend.routes.robots.publish_robot_mqtt")
+    def test_teleop_immediate_stop_payload_and_race_guard(self, mock_pub):
+        self._seed_online_fresh_robot()
+        robots.set_robot_mode(
+            "robot01",
+            robots.ModeInput(mode="MANUAL_WASD"),
+            fake_request(),
+        )
+        mock_pub.reset_mock()
+
+        # 1. Release stop publishes exact {"robot_id": "robot01", "stop": True} with qos=1
+        stop_res = robots.send_robot_teleop(
+            "robot01",
+            robots.TeleopInput(keys=[], stop=True, seq=2, session_id="sess_a"),
+            fake_request(),
+        )
+        self.assertTrue(stop_res["stopped"])
+        mock_pub.assert_called_once_with(
+            "firescout/robot/robot01/teleop",
+            {"robot_id": "robot01", "stop": True},
+            qos=1,
+        )
+        parsed = parse_teleop_payload(
+            mock_pub.call_args.args[1], expected_robot_id="robot01"
+        )
+        self.assertIsNotNone(parsed)
+        self.assertEqual((parsed[0], parsed[1]), (0.0, 0.0))
+
+        # 2. Out-of-order HTTP race: an older move (seq=1) arriving AFTER stop (seq=2)
+        #    must be dropped immediately before publishing to MQTT.
+        mock_pub.reset_mock()
+        ooo_res = robots.send_robot_teleop(
+            "robot01",
+            robots.TeleopInput(
+                keys=["W"], speed_scale=0.75, ttl_ms=180, seq=1, session_id="sess_a"
+            ),
+            fake_request(),
+        )
+        self.assertTrue(ooo_res["stopped"])
+        self.assertTrue(ooo_res.get("dropped_stale"))
+        mock_pub.assert_not_called()
+
+        # 3. If a stop arrives while an in-flight move is checking DB state,
+        #    the stale move must be dropped rather than published after stop.
+        mock_pub.reset_mock()
+        real_get_robot = robots.get_robot
+
+        def get_robot_with_concurrent_stop(robot_id: str):
+            state = real_get_robot(robot_id)
+            robots.send_robot_teleop(
+                robot_id,
+                robots.TeleopInput(keys=[], stop=True, seq=4, session_id="sess_a"),
+                fake_request(),
+            )
+            return state
+
+        with patch(
+            "backend.routes.robots.get_robot",
+            side_effect=get_robot_with_concurrent_stop,
+        ):
+            stale_res = robots.send_robot_teleop(
+                "robot01",
+                robots.TeleopInput(
+                    keys=["W"], speed_scale=0.75, ttl_ms=180, seq=3, session_id="sess_a"
+                ),
+                fake_request(),
+            )
+
+        self.assertTrue(stale_res["stopped"])
+        # Only the stop packet was published; the stale "W" move was dropped.
+        mock_pub.assert_called_once_with(
+            "firescout/robot/robot01/teleop",
+            {"robot_id": "robot01", "stop": True},
+            qos=1,
+        )
 
 
 if __name__ == "__main__":

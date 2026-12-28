@@ -12,7 +12,8 @@ Single ROS 2 node publishing all robot telemetry over one MQTT connection:
 
 Subscribes to operator control topics:
   - firescout/robot/<ROBOT_ID>/estop      (immediate zero /cmd_vel + cancel Nav2 goal)
-  - firescout/robot/<ROBOT_ID>/command    (NAVIGATE_AND_INSPECT / INSPECT_HERE / CANCEL)
+  - firescout/robot/<ROBOT_ID>/command    (NAVIGATE_TO_POSE / NAVIGATE_AND_INSPECT / NAVIGATE_WAYPOINTS / SET_INITIAL_POSE / GLOBAL_LOCALIZATION / INSPECT_HERE / CANCEL)
+  - firescout/robot/<ROBOT_ID>/teleop     (real-time WASD / velocity teleop -> TwistStamped /cmd_vel_smoothed)
 
 No Pillow/NumPy required on Raspberry Pi (uses Python stdlib zlib + struct).
 
@@ -30,6 +31,7 @@ import json
 import math
 import os
 import struct
+import threading
 import time
 import zlib
 
@@ -112,15 +114,55 @@ def build_status_payload(
     return payload
 
 
+COLLISION_ACTION_NAMES = {
+    0: "CLEAR",
+    1: "STOP",
+    2: "SLOWDOWN",
+    3: "APPROACH",
+    4: "LIMIT",
+}
+
+
+def build_collision_payload(
+    robot_id: str,
+    action_type: int,
+    polygon_name: str,
+    mode: str,
+    collision_monitor_active: bool,
+    timestamp: str | None = None,
+) -> dict:
+    code = int(action_type)
+    action = COLLISION_ACTION_NAMES.get(code, f"UNKNOWN_{code}")
+    return {
+        "robot_id": robot_id,
+        "blocked": code == 1,
+        "active": code != 0,
+        "action": action,
+        "action_type": code,
+        "polygon_name": str(polygon_name or ""),
+        "mode": mode,
+        "collision_monitor_active": bool(collision_monitor_active),
+        "timestamp": timestamp or utc_now_iso(),
+    }
+
+
 def build_heartbeat_payload(
     robot_id: str,
     tf_available: bool,
+    collision_blocked: bool = False,
+    collision_action: str = "CLEAR",
+    collision_polygon: str = "",
+    collision_monitor_active: bool = False,
     timestamp: str | None = None,
 ) -> dict:
     return {
         "robot_id": robot_id,
         "state": "ONLINE",
         "tf_status": "available" if tf_available else "unavailable",
+        "collision_blocked": bool(collision_blocked),
+        "collision_action": str(collision_action or "CLEAR"),
+        "collision_polygon": str(collision_polygon or ""),
+        "collision_monitor_active": bool(collision_monitor_active),
         "timestamp": timestamp or utc_now_iso(),
     }
 
@@ -311,6 +353,9 @@ def build_command_ack_payload(
     clearance_m: float | None = None,
     edge_state: str | None = None,
     edge_id: str | None = None,
+    waypoint_index: int | None = None,
+    waypoint_total: int | None = None,
+    missed_waypoints: list[int] | None = None,
     timestamp: str | None = None,
 ) -> dict:
     payload = {
@@ -327,7 +372,158 @@ def build_command_ack_payload(
         payload["edge_state"] = edge_state
     if edge_id is not None:
         payload["edge_id"] = edge_id
+    if waypoint_index is not None:
+        payload["waypoint_index"] = int(waypoint_index)
+    if waypoint_total is not None:
+        payload["waypoint_total"] = int(waypoint_total)
+    if missed_waypoints is not None:
+        payload["missed_waypoints"] = [int(i) for i in missed_waypoints]
     return payload
+
+
+TELEOP_KEY_DIRECTIONS = {
+    "W": (1.0, 0.0),
+    "FORWARD": (1.0, 0.0),
+    "FWD": (1.0, 0.0),
+    "UP": (1.0, 0.0),
+    "S": (-1.0, 0.0),
+    "BACKWARD": (-1.0, 0.0),
+    "BACK": (-1.0, 0.0),
+    "REVERSE": (-1.0, 0.0),
+    "REV": (-1.0, 0.0),
+    "DOWN": (-1.0, 0.0),
+    "A": (0.0, 1.0),
+    "LEFT": (0.0, 1.0),
+    "TURN_LEFT": (0.0, 1.0),
+    "D": (0.0, -1.0),
+    "RIGHT": (0.0, -1.0),
+    "TURN_RIGHT": (0.0, -1.0),
+    "WA": (1.0, 1.0),
+    "AW": (1.0, 1.0),
+    "WD": (1.0, -1.0),
+    "DW": (1.0, -1.0),
+    "SA": (-1.0, 1.0),
+    "AS": (-1.0, 1.0),
+    "SD": (-1.0, -1.0),
+    "DS": (-1.0, -1.0),
+    "STOP": (0.0, 0.0),
+    "SPACE": (0.0, 0.0),
+    "IDLE": (0.0, 0.0),
+    "NONE": (0.0, 0.0),
+    "": (0.0, 0.0),
+}
+
+
+def _clamp(value: float, low: float, high: float) -> float:
+    return max(low, min(high, value))
+
+
+def parse_teleop_payload(
+    data: dict,
+    expected_robot_id: str,
+    default_linear: float = 0.20,
+    default_angular: float = 1.25,
+    max_linear: float = 0.25,
+    max_angular: float = 1.50,
+    default_timeout_s: float = 0.45,
+) -> tuple[float, float, float] | None:
+    """
+    Parse an MQTT teleop command into (linear_x, angular_z, ttl_seconds).
+
+    Returns None when the message is for another robot_id or cannot be parsed.
+    Supports both direct velocities ({"linear": 0.2, "angular": 0.0}) and
+    WASD key/action commands ({"action": "W"}, {"key": "a"}, {"keys": ["w", "d"]}).
+    """
+    if not isinstance(data, dict):
+        return None
+
+    msg_robot_id = data.get("robot_id")
+    if msg_robot_id is not None and str(msg_robot_id) != expected_robot_id:
+        return None
+
+    ttl_s = default_timeout_s
+    raw_ttl_ms = data.get("ttl_ms", data.get("timeout_ms"))
+    if raw_ttl_ms is not None:
+        try:
+            ttl_ms = float(raw_ttl_ms)
+            if math.isfinite(ttl_ms):
+                ttl_s = _clamp(ttl_ms / 1000.0, 0.15, 0.80)
+        except (TypeError, ValueError):
+            pass
+
+    if data.get("stop") is True:
+        return 0.0, 0.0, ttl_s
+
+    has_numeric = any(
+        k in data for k in ("linear", "linear_x", "vx", "angular", "angular_z", "wz")
+    )
+    if has_numeric:
+        raw_lin = data.get(
+            "linear", data.get("linear_x", data.get("vx", 0.0))
+        )
+        raw_ang = data.get(
+            "angular", data.get("angular_z", data.get("wz", 0.0))
+        )
+        try:
+            lin = float(raw_lin)
+            ang = float(raw_ang)
+        except (TypeError, ValueError):
+            return None
+        if not (math.isfinite(lin) and math.isfinite(ang)):
+            return 0.0, 0.0, ttl_s
+        return (
+            _clamp(lin, -max_linear, max_linear),
+            _clamp(ang, -max_angular, max_angular),
+            ttl_s,
+        )
+
+    speed_scale = 1.0
+    raw_scale = data.get("speed_scale", data.get("speed"))
+    if raw_scale is not None:
+        try:
+            parsed_scale = float(raw_scale)
+            if math.isfinite(parsed_scale):
+                speed_scale = _clamp(parsed_scale, 0.0, 1.0)
+        except (TypeError, ValueError):
+            pass
+
+    tokens: list[str] = []
+    if "keys" in data and isinstance(data["keys"], list):
+        tokens = [str(item).strip().upper() for item in data["keys"]]
+    else:
+        raw_action = data.get(
+            "action", data.get("key", data.get("direction"))
+        )
+        if raw_action is None:
+            return None
+        action_str = str(raw_action).strip().upper()
+        if action_str in TELEOP_KEY_DIRECTIONS:
+            tokens = [action_str]
+        else:
+            normalized = action_str.replace("+", " ").replace(",", " ")
+            tokens = [tok for tok in normalized.split() if tok]
+
+    if not tokens:
+        return 0.0, 0.0, ttl_s
+
+    lin_dir = 0.0
+    ang_dir = 0.0
+    seen_tokens: set[str] = set()
+    for tok in tokens:
+        if tok in seen_tokens:
+            continue
+        seen_tokens.add(tok)
+        vec = TELEOP_KEY_DIRECTIONS.get(tok)
+        if vec is None:
+            return None
+        lin_dir += vec[0]
+        ang_dir += vec[1]
+
+    lin_dir = _clamp(lin_dir, -1.0, 1.0)
+    ang_dir = _clamp(ang_dir, -1.0, 1.0)
+    lin = _clamp(lin_dir * default_linear * speed_scale, -max_linear, max_linear)
+    ang = _clamp(ang_dir * default_angular * speed_scale, -max_angular, max_angular)
+    return lin, ang, ttl_s
 
 
 def _try_load_dotenv():
@@ -356,7 +552,12 @@ def main():
     _try_load_dotenv()
 
     import rclpy
-    from geometry_msgs.msg import PoseStamped, Twist
+    from geometry_msgs.msg import (
+        PoseStamped,
+        PoseWithCovarianceStamped,
+        Twist,
+        TwistStamped,
+    )
     from nav_msgs.msg import OccupancyGrid
     from rclpy.action import ActionClient
     from rclpy.duration import Duration
@@ -364,12 +565,22 @@ def main():
     from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
     from rclpy.time import Time
     from sensor_msgs.msg import LaserScan
+    from std_msgs.msg import Bool
+    from std_srvs.srv import Empty
     from tf2_ros import Buffer, TransformException, TransformListener
 
     try:
         from nav2_msgs.action import NavigateToPose
     except ImportError:
         NavigateToPose = None
+    try:
+        from nav2_msgs.action import FollowWaypoints
+    except ImportError:
+        FollowWaypoints = None
+    try:
+        from nav2_msgs.msg import CollisionMonitorState
+    except ImportError:
+        CollisionMonitorState = None
 
     mqtt_host = os.getenv("MQTT_HOST", "10.81.124.4")
     mqtt_port = int(os.getenv("MQTT_PORT", "1883"))
@@ -382,12 +593,20 @@ def main():
     ros_map_topic = os.getenv("ROS_MAP_TOPIC", "/map")
     ros_scan_topic = os.getenv("ROS_SCAN_TOPIC", "/scan")
 
-    pose_interval = float(os.getenv("POSE_PUBLISH_INTERVAL", "1.0"))
+    pose_interval = float(os.getenv("POSE_PUBLISH_INTERVAL", "0.2"))
     heartbeat_interval = float(os.getenv("HEARTBEAT_INTERVAL", "2.0"))
     map_interval = float(os.getenv("MAP_PUBLISH_INTERVAL", "3.0"))
-    obstacle_interval = float(os.getenv("OBSTACLE_PUBLISH_INTERVAL", "1.0"))
+    obstacle_interval = float(os.getenv("OBSTACLE_PUBLISH_INTERVAL", "0.3"))
     max_obstacle_points = int(os.getenv("MAX_OBSTACLE_POINTS", "180"))
     max_tf_age = float(os.getenv("MAX_TF_AGE_SECONDS", "2.0"))
+    teleop_linear_speed = float(os.getenv("TELEOP_LINEAR_SPEED", "0.20"))
+    teleop_angular_speed = float(os.getenv("TELEOP_ANGULAR_SPEED", "1.25"))
+    teleop_max_linear = float(os.getenv("TELEOP_MAX_LINEAR", "0.25"))
+    teleop_max_angular = float(os.getenv("TELEOP_MAX_ANGULAR", "1.50"))
+    teleop_timeout_s = float(os.getenv("TELEOP_TIMEOUT_SECONDS", "0.45"))
+    teleop_use_collision_monitor = os.getenv(
+        "TELEOP_USE_COLLISION_MONITOR", "false"
+    ).strip().lower() in ("1", "true", "yes", "on")
 
     topic_base = f"firescout/robot/{robot_id}"
     topic_status = f"{topic_base}/status"
@@ -397,8 +616,18 @@ def main():
     topic_obstacles = f"{topic_base}/obstacles"
     topic_estop = f"{topic_base}/estop"
     topic_command = f"{topic_base}/command"
+    topic_teleop = f"{topic_base}/teleop"
     topic_command_ack = f"{topic_base}/command_ack"
+    topic_collision = f"{topic_base}/collision"
     cmd_vel_topic = os.getenv("ROS_CMD_VEL_TOPIC", "/cmd_vel")
+    teleop_cmd_vel_topic = os.getenv("ROS_TELEOP_CMD_VEL_TOPIC", "/cmd_vel")
+    teleop_safe_cmd_vel_topic = os.getenv(
+        "ROS_TELEOP_SAFE_CMD_VEL_TOPIC", "/cmd_vel_smoothed"
+    )
+    collision_state_topic = os.getenv(
+        "ROS_COLLISION_STATE_TOPIC", "/collision_monitor_state"
+    )
+    estop_ros_topic = os.getenv("ROS_ESTOP_TOPIC", "/firescout/estop")
 
     class FireScoutRobotBridge(Node):
         def __init__(self):
@@ -421,7 +650,20 @@ def main():
             self.active_goal_handle = None
             self.active_command_id = None
             self.active_command_edge_id = None
+            self.active_waypoint_last_idx = None
+            self.teleop_active = False
+            self.teleop_linear = 0.0
+            self.teleop_angular = 0.0
+            self.teleop_deadline_mono = 0.0
+            self.teleop_stop_burst_remaining = 0
+            self.collision_action_type = 0
+            self.collision_polygon_name = ""
+            self.last_collision_msg_mono = 0.0
+            self.last_collision_pub_mono = 0.0
+            self.logged_teleop_route = None
+            self.mqtt_event_lock = threading.Lock()
             self.pending_mqtt_events = []
+            self.pending_teleop_event = None
 
             self.tf_buffer = Buffer()
             self.tf_listener = TransformListener(self.tf_buffer, self)
@@ -442,10 +684,44 @@ def main():
             self.client.loop_start()
 
             self.cmd_vel_pub = self.create_publisher(Twist, cmd_vel_topic, 10)
+            self.teleop_cmd_vel_pub = self.create_publisher(
+                TwistStamped, teleop_cmd_vel_topic, 10
+            )
+            self.teleop_safe_cmd_vel_pub = self.create_publisher(
+                TwistStamped, teleop_safe_cmd_vel_topic, 10
+            )
+            self.collision_state_sub = (
+                self.create_subscription(
+                    CollisionMonitorState,
+                    collision_state_topic,
+                    self._on_collision_state,
+                    10,
+                )
+                if CollisionMonitorState is not None
+                else None
+            )
+            estop_qos = QoSProfile(
+                depth=1,
+                durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                reliability=ReliabilityPolicy.RELIABLE,
+            )
+            self.estop_pub = self.create_publisher(Bool, estop_ros_topic, estop_qos)
+            self.estop_pub.publish(Bool(data=False))
             self.nav_client = (
                 ActionClient(self, NavigateToPose, "navigate_to_pose")
                 if NavigateToPose is not None
                 else None
+            )
+            self.waypoint_client = (
+                ActionClient(self, FollowWaypoints, "follow_waypoints")
+                if FollowWaypoints is not None
+                else None
+            )
+            self.initial_pose_pub = self.create_publisher(
+                PoseWithCovarianceStamped, "/initialpose", 10
+            )
+            self.global_loc_client = self.create_client(
+                Empty, "/reinitialize_global_localization"
             )
 
             map_qos = QoSProfile(
@@ -481,13 +757,18 @@ def main():
                 1.0, self._flush_map_if_due
             )
             self.control_timer = self.create_timer(
-                0.1, self._process_control_events
+                0.05, self._process_control_events
             )
 
             self.get_logger().info(
                 f"Unified FIRE SCOUT bridge started for {robot_id} -> "
                 f"mqtt://{mqtt_host}:{mqtt_port}/{topic_base}/+ "
-                f"(TF {map_frame}->{base_frame}, map={ros_map_topic}, scan={ros_scan_topic})"
+                f"(TF {map_frame}->{base_frame}, map={ros_map_topic}, "
+                f"scan={ros_scan_topic}, teleop_direct={teleop_cmd_vel_topic}, "
+                f"teleop_use_cm={teleop_use_collision_monitor}, "
+                f"teleop_safe={teleop_safe_cmd_vel_topic}, "
+                f"collision={collision_state_topic}, "
+                f"pose_dt={pose_interval}s, obs_dt={obstacle_interval}s)"
             )
 
         def _on_mqtt_connect(self, client, userdata, flags, rc, properties=None):
@@ -499,6 +780,7 @@ def main():
             self.mqtt_connected = True
             client.subscribe(topic_estop, qos=1)
             client.subscribe(topic_command, qos=1)
+            client.subscribe(topic_teleop, qos=0)
             online_payload = json.dumps(
                 build_status_payload(robot_id, "ONLINE", utc_now_iso()),
                 separators=(",", ":"),
@@ -507,7 +789,7 @@ def main():
             if self.latest_map_msg is not None:
                 self.has_unsent_map = True
             self.get_logger().info(
-                "MQTT connected, ONLINE status published, subscribed to estop & command"
+                "MQTT connected, ONLINE status published, subscribed to estop, command & teleop"
             )
 
         def _on_mqtt_disconnect(self, client, userdata, *args):
@@ -515,12 +797,26 @@ def main():
 
         def _on_mqtt_message(self, client, userdata, msg):
             kind = msg.topic.rsplit("/", 1)[-1]
-            if kind not in ("estop", "command"):
+            if kind not in ("estop", "command", "teleop"):
                 return
             try:
-                data = json.loads(msg.payload.decode("utf-8"))
+                raw_text = msg.payload.decode("utf-8").strip()
+                if kind == "teleop":
+                    try:
+                        data = json.loads(raw_text)
+                    except ValueError:
+                        data = {"action": raw_text}
+                    if isinstance(data, str):
+                        data = {"action": data}
+                    if isinstance(data, dict):
+                        with self.mqtt_event_lock:
+                            self.pending_teleop_event = (time.monotonic(), data)
+                    return
+
+                data = json.loads(raw_text)
                 if isinstance(data, dict):
-                    self.pending_mqtt_events.append((kind, data))
+                    with self.mqtt_event_lock:
+                        self.pending_mqtt_events.append((kind, data))
             except Exception as exc:
                 self.get_logger().warning(f"Ignored invalid MQTT {kind}: {exc}")
 
@@ -532,6 +828,9 @@ def main():
             clearance_m: float | None = None,
             edge_state: str | None = None,
             edge_id: str | None = None,
+            waypoint_index: int | None = None,
+            waypoint_total: int | None = None,
+            missed_waypoints: list[int] | None = None,
         ):
             payload = build_command_ack_payload(
                 robot_id=robot_id,
@@ -542,6 +841,9 @@ def main():
                 clearance_m=clearance_m,
                 edge_state=edge_state,
                 edge_id=edge_id,
+                waypoint_index=waypoint_index,
+                waypoint_total=waypoint_total,
+                missed_waypoints=missed_waypoints,
             )
             self.client.publish(
                 topic_command_ack,
@@ -549,8 +851,154 @@ def main():
                 qos=1,
             )
 
+        def _is_collision_monitor_active(self) -> bool:
+            return self.teleop_safe_cmd_vel_pub.get_subscription_count() > 0
+
+        def _current_motion_mode(self) -> str:
+            if self.estop_active:
+                return "estop"
+            if self.teleop_active:
+                return "teleop"
+            if self.active_goal_handle is not None:
+                return "nav2"
+            return "idle"
+
+        def _publish_collision_event(self, action_type: int, polygon_name: str):
+            if not self.mqtt_connected:
+                return
+            payload = build_collision_payload(
+                robot_id=robot_id,
+                action_type=action_type,
+                polygon_name=polygon_name,
+                mode=self._current_motion_mode(),
+                collision_monitor_active=self._is_collision_monitor_active(),
+            )
+            self.client.publish(
+                topic_collision,
+                json.dumps(payload, separators=(",", ":")),
+                qos=1,
+            )
+            self.last_collision_pub_mono = time.monotonic()
+
+        def _on_collision_state(self, msg):
+            now_mono = time.monotonic()
+            self.last_collision_msg_mono = now_mono
+            action_type = int(msg.action_type)
+            polygon_name = str(msg.polygon_name or "")
+            changed = (
+                action_type != self.collision_action_type
+                or polygon_name != self.collision_polygon_name
+            )
+            self.collision_action_type = action_type
+            self.collision_polygon_name = polygon_name
+
+            if changed:
+                action_name = COLLISION_ACTION_NAMES.get(
+                    action_type, f"UNKNOWN_{action_type}"
+                )
+                if action_type == 1:
+                    self.get_logger().warning(
+                        f"CollisionMonitor STOP triggered by '{polygon_name}' "
+                        f"(mode={self._current_motion_mode()})"
+                    )
+                elif action_type == 0:
+                    self.get_logger().info("CollisionMonitor cleared (CLEAR)")
+                else:
+                    self.get_logger().info(
+                        f"CollisionMonitor {action_name} by '{polygon_name}' "
+                        f"(mode={self._current_motion_mode()})"
+                    )
+                self._publish_collision_event(action_type, polygon_name)
+            elif (
+                action_type != 0
+                and (now_mono - self.last_collision_pub_mono) >= 0.5
+            ):
+                self._publish_collision_event(action_type, polygon_name)
+
+        def _publish_teleop_twist(self, linear_x: float, angular_z: float):
+            msg = TwistStamped()
+            msg.header.stamp = self.get_clock().now().to_msg()
+            msg.header.frame_id = self.active_base_frame or base_frame
+            msg.twist.linear.x = float(linear_x)
+            msg.twist.angular.z = float(angular_z)
+            if teleop_use_collision_monitor and self._is_collision_monitor_active():
+                if self.logged_teleop_route != "safe":
+                    self.logged_teleop_route = "safe"
+                    self.get_logger().info(
+                        f"Teleop routing via CollisionMonitor ({teleop_safe_cmd_vel_topic})"
+                    )
+                self.teleop_safe_cmd_vel_pub.publish(msg)
+            else:
+                if self.logged_teleop_route != "direct":
+                    self.logged_teleop_route = "direct"
+                    reason = (
+                        "TELEOP_USE_COLLISION_MONITOR=false"
+                        if not teleop_use_collision_monitor
+                        else "CollisionMonitor inactive"
+                    )
+                    self.get_logger().info(
+                        f"{reason}; teleop direct ({teleop_cmd_vel_topic})"
+                    )
+                self.teleop_cmd_vel_pub.publish(msg)
+
+        def _stop_teleop(self, send_burst: bool = True):
+            was_active = self.teleop_active
+            self.teleop_active = False
+            self.teleop_linear = 0.0
+            self.teleop_angular = 0.0
+            self.teleop_deadline_mono = 0.0
+            if send_burst:
+                self._publish_zero_twist()
+                self.teleop_stop_burst_remaining = 3 if was_active else max(
+                    self.teleop_stop_burst_remaining, 2
+                )
+            else:
+                self.teleop_stop_burst_remaining = 0
+
         def _publish_zero_twist(self):
             self.cmd_vel_pub.publish(Twist())
+            zero_stamped = TwistStamped()
+            zero_stamped.header.stamp = self.get_clock().now().to_msg()
+            zero_stamped.header.frame_id = self.active_base_frame or base_frame
+            if teleop_use_collision_monitor:
+                self.teleop_safe_cmd_vel_pub.publish(zero_stamped)
+            self.teleop_cmd_vel_pub.publish(zero_stamped)
+
+        def _handle_teleop(self, received_mono: float, data: dict):
+            parsed = parse_teleop_payload(
+                data=data,
+                expected_robot_id=robot_id,
+                default_linear=teleop_linear_speed,
+                default_angular=teleop_angular_speed,
+                max_linear=teleop_max_linear,
+                max_angular=teleop_max_angular,
+                default_timeout_s=teleop_timeout_s,
+            )
+            if parsed is None:
+                return
+
+            lin, ang, ttl_s = parsed
+            if self.estop_active:
+                self._stop_teleop(send_burst=False)
+                self._publish_zero_twist()
+                return
+
+            if abs(lin) < 1e-4 and abs(ang) < 1e-4:
+                self._stop_teleop(send_burst=True)
+                return
+
+            if self.active_goal_handle is not None:
+                self.get_logger().info(
+                    "Manual teleop received; canceling active Nav2 goal"
+                )
+                self._cancel_active_goal()
+
+            self.teleop_active = True
+            self.teleop_linear = lin
+            self.teleop_angular = ang
+            self.teleop_deadline_mono = received_mono + ttl_s
+            self.teleop_stop_burst_remaining = 0
+            self._publish_teleop_twist(lin, ang)
 
         def _cancel_active_goal(self):
             if self.active_goal_handle is not None:
@@ -595,12 +1043,15 @@ def main():
             if action == "CLEAR":
                 self.estop_active = False
                 self.estop_burst_remaining = 0
+                self.estop_pub.publish(Bool(data=False))
                 self.get_logger().info(f"E-STOP cleared: {reason}")
                 self._publish_ack(command_id, "CLEARED", f"E-STOP cleared: {reason}")
                 return
 
             self.estop_active = True
             self.estop_burst_remaining = 10
+            self._stop_teleop(send_burst=False)
+            self.estop_pub.publish(Bool(data=True))
             self._publish_zero_twist()
             self._cancel_active_goal()
             self.active_command_id = None
@@ -615,6 +1066,7 @@ def main():
             edge_id = data.get("edge_id")
 
             if cmd_type == "CANCEL":
+                self._stop_teleop(send_burst=True)
                 self._cancel_active_goal()
                 self._publish_zero_twist()
                 self.active_command_id = None
@@ -633,12 +1085,158 @@ def main():
                 )
                 return
 
+            if cmd_type == "SET_INITIAL_POSE":
+                raw_pose = data.get("pose") or data.get("target_pose") or data
+                try:
+                    ix = float(raw_pose["x"])
+                    iy = float(raw_pose["y"])
+                    iyaw = float(raw_pose.get("yaw", 0.0))
+                    cov_xy = float(data.get("cov_xy", 0.25))
+                    cov_yaw = float(data.get("cov_yaw", 0.068538919))
+                    if not all(
+                        math.isfinite(v) for v in (ix, iy, iyaw, cov_xy, cov_yaw)
+                    ):
+                        raise ValueError("Non-finite initial pose value")
+                except (KeyError, TypeError, ValueError):
+                    self._publish_ack(
+                        command_id,
+                        "REJECTED",
+                        "Invalid initial pose (expected pose: {x, y, yaw})",
+                    )
+                    return
+
+                init_msg = PoseWithCovarianceStamped()
+                init_msg.header.frame_id = map_frame
+                init_msg.header.stamp = self.get_clock().now().to_msg()
+                init_msg.pose.pose.position.x = ix
+                init_msg.pose.pose.position.y = iy
+                init_msg.pose.pose.orientation.z = math.sin(iyaw / 2.0)
+                init_msg.pose.pose.orientation.w = math.cos(iyaw / 2.0)
+                cov = [0.0] * 36
+                cov[0] = max(0.01, cov_xy)
+                cov[7] = max(0.01, cov_xy)
+                cov[35] = max(0.01, cov_yaw)
+                init_msg.pose.covariance = cov
+                self.initial_pose_pub.publish(init_msg)
+                self.get_logger().info(
+                    f"Published /initialpose from Dashboard ({command_id}): "
+                    f"x={ix:.2f}, y={iy:.2f}, yaw={iyaw:.2f}"
+                )
+                self._publish_ack(
+                    command_id,
+                    "SUCCEEDED",
+                    f"Initial pose set to ({ix:.2f}, {iy:.2f}, yaw={iyaw:.2f})",
+                )
+                return
+
+            if cmd_type == "GLOBAL_LOCALIZATION":
+                if not self.global_loc_client.wait_for_service(timeout_sec=1.0):
+                    self._publish_ack(
+                        command_id,
+                        "FAILED",
+                        "AMCL /reinitialize_global_localization service unavailable",
+                    )
+                    return
+                fut = self.global_loc_client.call_async(Empty.Request())
+                fut.add_done_callback(
+                    lambda f, cid=command_id: self._on_global_loc_result(f, cid)
+                )
+                self._publish_ack(
+                    command_id,
+                    "ACCEPTED",
+                    "Triggered AMCL global localization",
+                )
+                return
+
             if self.estop_active:
                 self._publish_ack(
                     command_id,
                     "REJECTED",
                     "E-STOP is active; clear E-STOP before sending goals",
                     edge_id=edge_id,
+                )
+                return
+
+            if cmd_type in ("NAVIGATE_WAYPOINTS", "FOLLOW_WAYPOINTS"):
+                if (
+                    self.waypoint_client is None
+                    or not self.waypoint_client.wait_for_server(timeout_sec=1.0)
+                ):
+                    self._publish_ack(
+                        command_id,
+                        "FAILED",
+                        "Nav2 follow_waypoints action server is unavailable",
+                        edge_id=edge_id,
+                    )
+                    return
+
+                raw_wps = data.get("waypoints")
+                if raw_wps is None:
+                    raw_wps = data.get("poses")
+                if not isinstance(raw_wps, list) or len(raw_wps) == 0:
+                    self._publish_ack(
+                        command_id,
+                        "REJECTED",
+                        "Invalid waypoints (expected non-empty list of {x, y, yaw})",
+                        edge_id=edge_id,
+                    )
+                    return
+
+                try:
+                    loops = int(data.get("number_of_loops", data.get("loops", 0)))
+                    if loops < 0:
+                        raise ValueError("number_of_loops must be >= 0")
+                    stamp = self.get_clock().now().to_msg()
+                    poses = []
+                    for wp in raw_wps:
+                        wx = float(wp["x"])
+                        wy = float(wp["y"])
+                        wyaw = float(wp.get("yaw", 0.0))
+                        if not all(math.isfinite(v) for v in (wx, wy, wyaw)):
+                            raise ValueError("Non-finite waypoint coordinate")
+                        p = PoseStamped()
+                        p.header.frame_id = map_frame
+                        p.header.stamp = stamp
+                        p.pose.position.x = wx
+                        p.pose.position.y = wy
+                        p.pose.orientation.z = math.sin(wyaw / 2.0)
+                        p.pose.orientation.w = math.cos(wyaw / 2.0)
+                        poses.append(p)
+                except (KeyError, TypeError, ValueError) as exc:
+                    self._publish_ack(
+                        command_id,
+                        "REJECTED",
+                        f"Invalid waypoints payload: {exc}",
+                        edge_id=edge_id,
+                    )
+                    return
+
+                goal_msg = FollowWaypoints.Goal()
+                goal_msg.poses = poses
+                if hasattr(goal_msg, "number_of_loops"):
+                    goal_msg.number_of_loops = loops
+
+                self._stop_teleop(send_burst=False)
+                self._cancel_active_goal()
+                self.active_command_id = command_id
+                self.active_command_edge_id = edge_id
+                self.active_waypoint_last_idx = None
+
+                total_wps = len(poses)
+                self.get_logger().info(
+                    f"Sending Nav2 FollowWaypoints {command_id}: "
+                    f"{total_wps} waypoints (loops={loops})"
+                )
+                send_future = self.waypoint_client.send_goal_async(
+                    goal_msg,
+                    feedback_callback=lambda fb, cid=command_id, tot=total_wps, eid=edge_id: self._on_waypoint_feedback(
+                        fb, cid, tot, eid
+                    ),
+                )
+                send_future.add_done_callback(
+                    lambda fut, cid=command_id, tot=total_wps, eid=edge_id: self._on_waypoint_goal_response(
+                        fut, cid, tot, eid
+                    )
                 )
                 return
 
@@ -679,6 +1277,7 @@ def main():
             pose.pose.orientation.w = math.cos(tyaw / 2.0)
             goal_msg.pose = pose
 
+            self._stop_teleop(send_burst=False)
             self._cancel_active_goal()
             self.active_command_id = command_id
             self.active_command_edge_id = edge_id
@@ -742,32 +1341,209 @@ def main():
             elif status_code == 5:
                 self._publish_ack(command_id, "CANCELED", "Nav2 goal canceled", edge_id=edge_id)
             else:
+                err_msg = getattr(getattr(res, "result", None), "error_msg", "") or ""
+                detail = (
+                    f"Nav2 goal failed (status={status_code}): {err_msg}"
+                    if err_msg
+                    else f"Nav2 goal ended with status code {status_code}"
+                )
+                self.get_logger().warning(f"{command_id}: {detail}")
                 self._publish_ack(
                     command_id,
                     "FAILED",
-                    f"Nav2 goal ended with status code {status_code}",
+                    detail,
                     edge_id=edge_id,
                 )
 
-        def _process_control_events(self):
-            if self.estop_burst_remaining > 0:
-                self._publish_zero_twist()
-                self.estop_burst_remaining -= 1
+        def _on_global_loc_result(self, future, command_id: str):
+            try:
+                future.result()
+                self.get_logger().info(
+                    f"AMCL global localization completed ({command_id})"
+                )
+                self._publish_ack(
+                    command_id,
+                    "SUCCEEDED",
+                    "AMCL particles dispersed across map; drive slightly to converge",
+                )
+            except Exception as exc:
+                self._publish_ack(
+                    command_id,
+                    "FAILED",
+                    f"AMCL global localization error: {exc}",
+                )
 
-            while self.pending_mqtt_events:
-                kind, data = self.pending_mqtt_events.pop(0)
+        def _on_waypoint_feedback(
+            self, feedback_msg, command_id: str, total_wps: int, edge_id: str | None
+        ):
+            if self.active_command_id != command_id:
+                return
+            idx = int(feedback_msg.feedback.current_waypoint)
+            if idx != self.active_waypoint_last_idx:
+                self.active_waypoint_last_idx = idx
+                self._publish_ack(
+                    command_id,
+                    "IN_PROGRESS",
+                    f"Navigating to waypoint {idx + 1}/{total_wps}",
+                    edge_id=edge_id,
+                    waypoint_index=idx,
+                    waypoint_total=total_wps,
+                )
+
+        def _on_waypoint_goal_response(
+            self, future, command_id: str, total_wps: int, edge_id: str | None
+        ):
+            try:
+                goal_handle = future.result()
+            except Exception as exc:
+                self._publish_ack(
+                    command_id,
+                    "FAILED",
+                    f"Waypoint goal send error: {exc}",
+                    edge_id=edge_id,
+                    waypoint_total=total_wps,
+                )
+                return
+
+            if not goal_handle.accepted:
+                self._publish_ack(
+                    command_id,
+                    "REJECTED",
+                    "Nav2 rejected FollowWaypoints goal",
+                    edge_id=edge_id,
+                    waypoint_total=total_wps,
+                )
+                return
+
+            self.active_goal_handle = goal_handle
+            self._publish_ack(
+                command_id,
+                "ACCEPTED",
+                f"Nav2 FollowWaypoints accepted ({total_wps} waypoints)",
+                edge_id=edge_id,
+                waypoint_index=0,
+                waypoint_total=total_wps,
+            )
+            result_future = goal_handle.get_result_async()
+            result_future.add_done_callback(
+                lambda fut, cid=command_id, tot=total_wps, eid=edge_id: self._on_waypoint_goal_result(
+                    fut, cid, tot, eid
+                )
+            )
+
+        def _on_waypoint_goal_result(
+            self, future, command_id: str, total_wps: int, edge_id: str | None
+        ):
+            self.active_goal_handle = None
+            self.active_waypoint_last_idx = None
+            if self.estop_active:
+                self._publish_ack(
+                    command_id,
+                    "ESTOPPED",
+                    "Waypoints interrupted by E-STOP",
+                    edge_id=edge_id,
+                    waypoint_total=total_wps,
+                )
+                return
+            try:
+                res = future.result()
+                status_code = int(res.status)
+                raw_missed = getattr(res.result, "missed_waypoints", []) or []
+                missed_indices = [
+                    int(w.waypoint_index) if hasattr(w, "waypoint_index") else int(w)
+                    for w in raw_missed
+                ]
+            except Exception as exc:
+                self._publish_ack(
+                    command_id,
+                    "FAILED",
+                    f"Waypoint result error: {exc}",
+                    edge_id=edge_id,
+                    waypoint_total=total_wps,
+                )
+                return
+
+            if status_code == 4:
+                detail = (
+                    f"Completed all {total_wps} waypoints"
+                    if not missed_indices
+                    else f"Finished {total_wps} waypoints (missed indices: {missed_indices})"
+                )
+                self._publish_ack(
+                    command_id,
+                    "SUCCEEDED",
+                    detail,
+                    edge_id=edge_id,
+                    waypoint_total=total_wps,
+                    missed_waypoints=missed_indices,
+                )
+            elif status_code == 5:
+                self._publish_ack(
+                    command_id,
+                    "CANCELED",
+                    "Nav2 FollowWaypoints canceled",
+                    edge_id=edge_id,
+                    waypoint_total=total_wps,
+                    missed_waypoints=missed_indices,
+                )
+            else:
+                self._publish_ack(
+                    command_id,
+                    "FAILED",
+                    f"Nav2 FollowWaypoints ended with status code {status_code}",
+                    edge_id=edge_id,
+                    waypoint_total=total_wps,
+                    missed_waypoints=missed_indices,
+                )
+
+        def _process_control_events(self):
+            with self.mqtt_event_lock:
+                events = self.pending_mqtt_events
+                self.pending_mqtt_events = []
+                teleop_event = self.pending_teleop_event
+                self.pending_teleop_event = None
+
+            for kind, data in events:
                 if kind == "estop":
                     self._handle_estop(data)
                 elif kind == "command":
                     self._handle_command(data)
 
+            if self.estop_burst_remaining > 0:
+                self._publish_zero_twist()
+                self.estop_burst_remaining -= 1
+
+            handled_teleop_now = False
+            if teleop_event is not None:
+                self._handle_teleop(teleop_event[0], teleop_event[1])
+                handled_teleop_now = True
+
+            if self.estop_active:
+                self.teleop_active = False
+                self.teleop_stop_burst_remaining = 0
+                return
+
+            now = time.monotonic()
+            if self.teleop_active:
+                if not self.mqtt_connected or now >= self.teleop_deadline_mono:
+                    self._stop_teleop(send_burst=True)
+                elif not handled_teleop_now:
+                    self._publish_teleop_twist(
+                        self.teleop_linear, self.teleop_angular
+                    )
+            elif not handled_teleop_now and self.teleop_stop_burst_remaining > 0:
+                self._publish_teleop_twist(0.0, 0.0)
+                self.teleop_stop_burst_remaining -= 1
+
         def _lookup_robot_tf(self):
             candidates = []
             for frame in (
+                self.active_base_frame,
                 base_frame,
                 "base_link",
                 "base_footprint",
                 "base",
+                "laser",
                 self.last_scan_frame,
             ):
                 if frame and frame not in candidates:
@@ -780,7 +1556,7 @@ def main():
                         map_frame,
                         frame,
                         Time(),
-                        timeout=Duration(seconds=0.1),
+                        timeout=Duration(seconds=0.0),
                     )
                     if self.active_base_frame != frame:
                         self.active_base_frame = frame
@@ -856,16 +1632,29 @@ def main():
                 yaw=yaw,
                 tf_age_seconds=tf_age,
             )
-            self.client.publish(
-                topic_pose,
-                json.dumps(payload, separators=(",", ":")),
-                qos=0,
-            )
+            if self.mqtt_connected:
+                self.client.publish(
+                    topic_pose,
+                    json.dumps(payload, separators=(",", ":")),
+                    qos=0,
+                )
 
         def _publish_heartbeat(self):
+            cm_active = self._is_collision_monitor_active()
+            if not cm_active and self.collision_action_type != 0:
+                self.collision_action_type = 0
+                self.collision_polygon_name = ""
+            action_name = COLLISION_ACTION_NAMES.get(
+                self.collision_action_type,
+                f"UNKNOWN_{self.collision_action_type}",
+            )
             payload = build_heartbeat_payload(
                 robot_id=robot_id,
                 tf_available=self.tf_available,
+                collision_blocked=(self.collision_action_type == 1),
+                collision_action=action_name,
+                collision_polygon=self.collision_polygon_name,
+                collision_monitor_active=cm_active,
             )
             self.client.publish(
                 topic_heartbeat,
@@ -895,7 +1684,7 @@ def main():
                     map_frame,
                     scan_frame,
                     Time(),
-                    timeout=Duration(seconds=0.05),
+                    timeout=Duration(seconds=0.0),
                 )
             except TransformException:
                 return
@@ -972,7 +1761,7 @@ def main():
                     grid_data=msg.data,
                 )
                 encoded = json.dumps(payload, separators=(",", ":"))
-                result = self.client.publish(topic_map, encoded, qos=1)
+                result = self.client.publish(topic_map, encoded, qos=1, retain=True)
                 if result.rc == 0:
                     self.last_map_publish_mono = now_mono
                     self.has_unsent_map = False
@@ -989,6 +1778,11 @@ def main():
                 self.get_logger().error(f"Map encode/publish error: {exc}")
 
         def shutdown_mqtt(self):
+            try:
+                self._stop_teleop(send_burst=False)
+                self._publish_zero_twist()
+            except Exception:
+                pass
             try:
                 offline_payload = json.dumps(
                     build_status_payload(robot_id, "OFFLINE", utc_now_iso()),
