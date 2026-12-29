@@ -9,6 +9,19 @@ type NodeInfo = {
     map_x?: number | null
     map_y?: number | null
     map_frame?: string | null
+    latest_reading?: {
+        temperature_c: number
+        humidity_pct: number
+        mq2_raw: number
+        mq2_voltage?: number | null
+        received_at: string
+    } | null
+    fire_assessment?: {
+        state: string
+        label: string
+        severity: 'normal' | 'warning' | 'danger' | 'uncertain'
+        confidence: number
+    } | null
 }
 
 type MapData =
@@ -61,7 +74,17 @@ type RobotCommandSummary = {
     updated_at: string | null
 }
 
-type RobotControlMode = 'AUTO_NODE_NAV' | 'MANUAL_WASD'
+type RobotControlMode = 'AUTO_NODE_NAV' | 'MANUAL_WASD' | 'AUTO_ALERT_RESPONSE'
+
+type AutoAlertState = {
+    enabled: boolean
+    standoff_m: number
+    cooldown_seconds: number
+    trigger_states: string[]
+    last_node_id: string | null
+    last_state: string | null
+    last_dispatched_at: string | null
+}
 
 type RobotControlState = {
     control_mode?: RobotControlMode
@@ -69,6 +92,7 @@ type RobotControlState = {
     estop_reason: string | null
     estop_updated_at: string | null
     last_command: RobotCommandSummary | null
+    auto_alert?: AutoAlertState
 }
 
 type RobotCollisionState = {
@@ -110,12 +134,13 @@ type Props = {
     nodes: NodeInfo[]
     robotId?: string
     canControl?: boolean
+    onRequestOperatorLogin?: () => void
+    onNodesChanged?: () => void
 }
 
-// Physical FIRE-SCOUT robot dimensions (meters): 30 cm length x 26 cm width x 10 cm height
+// Physical FIRE-SCOUT robot footprint (meters): 30 cm length x 26 cm width
 const ROBOT_LENGTH_M = 0.30
 const ROBOT_WIDTH_M = 0.26
-const ROBOT_HEIGHT_M = 0.10
 
 type SurroundingDistances = {
     front: number | null
@@ -214,36 +239,6 @@ function worldYawToSvgDeg(yaw: number, originYaw: number): number {
     return (-localYaw * 180) / Math.PI
 }
 
-function formatAge(seconds: number | null | undefined): string {
-    if (seconds == null || !Number.isFinite(seconds)) {
-        return 'No data'
-    }
-
-    if (seconds < 0) {
-        return '0.0s ago'
-    }
-
-    if (seconds < 60) {
-        return `${seconds.toFixed(1)}s ago`
-    }
-
-    if (seconds < 3600) {
-        const mins = Math.floor(seconds / 60)
-        const secs = Math.floor(seconds % 60)
-        return `${mins}m ${secs}s ago`
-    }
-
-    if (seconds < 86400) {
-        const hrs = Math.floor(seconds / 3600)
-        const mins = Math.floor((seconds % 3600) / 60)
-        return `${hrs}h ${mins}m ago`
-    }
-
-    const days = Math.floor(seconds / 86400)
-    const hrs = Math.floor((seconds % 86400) / 3600)
-    return `${days}d ${hrs}h ago`
-}
-
 function formatPoseReason(reason: string): string {
     switch (reason) {
         case 'ok':
@@ -281,17 +276,22 @@ function extractWasdKey(e: KeyboardEvent): string | null {
 export default function RobotMap({
     nodes,
     robotId = 'robot01',
-    canControl = true
+    canControl = true,
+    onRequestOperatorLogin,
+    onNodesChanged
 }: Props) {
     const [map, setMap] = useState<MapData | null>(null)
     const [loading, setLoading] = useState(true)
     const [error, setError] = useState('')
     const [zoom, setZoom] = useState(100)
+    const viewportRef = useRef<HTMLDivElement | null>(null)
+    const [viewportWidth, setViewportWidth] = useState(960)
 
     const [robot, setRobot] = useState<RobotLiveState | null>(null)
     const [robotLoading, setRobotLoading] = useState(true)
     const [robotError, setRobotError] = useState('')
     const [showObstacles, setShowObstacles] = useState(true)
+    const [nodeOverlayMode, setNodeOverlayMode] = useState<'alerts' | 'full' | 'minimal'>('alerts')
 
     const [pickGoalMode, setPickGoalMode] = useState(false)
     const [pickInitialPoseMode, setPickInitialPoseMode] = useState(false)
@@ -299,7 +299,8 @@ export default function RobotMap({
     const [placeNodeId, setPlaceNodeId] = useState('')
     const [placeNodeMode, setPlaceNodeMode] = useState(false)
     const [navNodeId, setNavNodeId] = useState('')
-    const [standoffM, setStandoffM] = useState(0.8)
+    const [standoffM, setStandoffM] = useState(0.1)
+    const [autoCooldownS, setAutoCooldownS] = useState(30)
     const [speedScale, setSpeedScale] = useState(0.75)
     const [activeKeys, setActiveKeys] = useState<string[]>([])
     const activeKeysRef = useRef<Set<string>>(new Set())
@@ -332,7 +333,9 @@ export default function RobotMap({
     const controlMode: RobotControlMode =
         robot?.control?.control_mode === 'MANUAL_WASD'
             ? 'MANUAL_WASD'
-            : 'AUTO_NODE_NAV'
+            : robot?.control?.control_mode === 'AUTO_ALERT_RESPONSE'
+                ? 'AUTO_ALERT_RESPONSE'
+                : 'AUTO_NODE_NAV'
 
     useEffect(() => {
         let active = true
@@ -424,6 +427,47 @@ export default function RobotMap({
         }
     }, [robotId, controlMode])
 
+    useEffect(() => {
+        const el = viewportRef.current
+        if (!el) return
+        const updateWidth = () => {
+            const next = Math.max(240, Math.floor(el.getBoundingClientRect().width) - 32)
+            setViewportWidth((prev) => (prev === next ? prev : next))
+        }
+        updateWidth()
+        if (typeof ResizeObserver !== 'undefined') {
+            const ro = new ResizeObserver(updateWidth)
+            ro.observe(el)
+            return () => ro.disconnect()
+        }
+        window.addEventListener('resize', updateWidth)
+        return () => window.removeEventListener('resize', updateWidth)
+    }, [map?.available])
+
+    const applyZoom = useCallback((nextZoom: number) => {
+        const clamped = Math.max(25, Math.min(800, nextZoom))
+        const el = viewportRef.current
+        if (!el || el.scrollWidth <= 0 || el.scrollHeight <= 0) {
+            setZoom(clamped)
+            return
+        }
+        const centerXRatio = (el.scrollLeft + el.clientWidth / 2) / el.scrollWidth
+        const centerYRatio = (el.scrollTop + el.clientHeight / 2) / el.scrollHeight
+        setZoom(clamped)
+        window.requestAnimationFrame(() => {
+            const target = viewportRef.current
+            if (!target) return
+            target.scrollLeft = Math.max(
+                0,
+                centerXRatio * target.scrollWidth - target.clientWidth / 2
+            )
+            target.scrollTop = Math.max(
+                0,
+                centerYRatio * target.scrollHeight - target.clientHeight / 2
+            )
+        })
+    }, [])
+
     const markers = map?.available
         ? nodes.flatMap((node) => {
             if (
@@ -458,22 +502,41 @@ export default function RobotMap({
         })
         : []
 
-    // True physical metric scaling in map pixel units
+    // Fit map cleanly inside viewport at 100% zoom, then scale linearly in CSS pixels
     const resolution = map?.available && map.resolution > 0 ? map.resolution : 0.05
-    const minMapDim = map?.available ? Math.min(map.width, map.height) : 100
-
-    const robotLenPx = ROBOT_LENGTH_M / resolution
-    const robotWidPx = ROBOT_WIDTH_M / resolution
-    const markerRadius = Math.max(1.2, Math.min(5.0, 0.08 / resolution))
-    const obstacleDotRadius = Math.max(0.35, Math.min(1.2, 0.025 / resolution))
-    const labelFontSize = Math.max(2.2, Math.min(11, minMapDim * 0.042))
-    const labelStrokeWidth = Math.max(0.3, labelFontSize * 0.14)
-
+    const FIT_MAX_HEIGHT_PX = 560
     const fitBaseWidthPx =
-        map?.available && map.height > 0
-            ? Math.max(120, Math.round(560 * (map.width / map.height)))
+        map?.available && map.width > 0 && map.height > 0
+            ? Math.max(
+                160,
+                Math.round(
+                    Math.min(
+                        viewportWidth,
+                        FIT_MAX_HEIGHT_PX * (map.width / map.height)
+                    )
+                )
+            )
             : 800
-    const canvasWidthStyle = `min(${zoom}%, ${Math.round((fitBaseWidthPx * zoom) / 100)}px)`
+    const renderedWidthPx = Math.max(80, Math.round((fitBaseWidthPx * zoom) / 100))
+    const canvasWidthStyle = `${renderedWidthPx}px`
+    const svgPerCssPx =
+        map?.available && renderedWidthPx > 0
+            ? map.width / renderedWidthPx
+            : 1
+
+    // True physical robot scale (30 cm x 26 cm) with minimum 18px screen visibility floor
+    const physRobotLenPx = ROBOT_LENGTH_M / resolution
+    const robotLenPx = Math.max(physRobotLenPx, 18 * svgPerCssPx)
+    const robotWidPx = robotLenPx * (ROBOT_WIDTH_M / ROBOT_LENGTH_M)
+    const robotHeadingRayPx = Math.max(0.15 / resolution, 10 * svgPerCssPx)
+    const markerRadius = Math.max(0.08 / resolution, 4.5 * svgPerCssPx)
+    const obstacleDotRadius = Math.max(0.025 / resolution, 1.3 * svgPerCssPx)
+
+    // Screen-consistent SVG text sizes (readable & non-overlapping at all map sizes and zooms)
+    const labelFontSize = 10.5 * svgPerCssPx
+    const labelStrokeWidth = 2.2 * svgPerCssPx
+    const robotLabelFontSize = 11.5 * svgPerCssPx
+    const robotLabelStrokeWidth = 2.4 * svgPerCssPx
 
     const surrounding =
         robot?.pose &&
@@ -584,6 +647,15 @@ export default function RobotMap({
     const estopActive = Boolean(robot?.control?.estop_active)
     const isManualMode = controlMode === 'MANUAL_WASD'
     const isAutoMode = controlMode === 'AUTO_NODE_NAV'
+    const isAutoAlertMode = controlMode === 'AUTO_ALERT_RESPONSE'
+    const alertingNodes = nodes.filter(
+        (n) =>
+            n.fire_assessment?.state === 'POSSIBLE_FIRE' ||
+            n.fire_assessment?.state === 'POSSIBLE_GAS_LEAK'
+    )
+    const placedNodesCount = nodes.filter(
+        (n) => n.map_x != null && n.map_y != null
+    ).length
     const canDriveWasd = Boolean(
         canControl && isManualMode && robot?.is_online && !estopActive
     )
@@ -897,14 +969,24 @@ export default function RobotMap({
         clearBackupStopTimer
     ])
 
-    async function switchControlMode(nextMode: RobotControlMode) {
-        if (controlBusy || nextMode === controlMode) return
+    async function switchControlMode(
+        nextMode: RobotControlMode,
+        forceUpdate = false,
+        overrideStandoff?: number,
+        overrideCooldown?: number
+    ) {
+        if (controlBusy || (!forceUpdate && nextMode === controlMode)) return
         releaseAllWasd()
         setPickGoalMode(false)
         setPickInitialPoseMode(false)
         setPickWaypointMode(false)
         setPlaceNodeMode(false)
-        await postRobotControl('mode', { mode: nextMode })
+        const payload: Record<string, unknown> = { mode: nextMode }
+        if (nextMode === 'AUTO_ALERT_RESPONSE') {
+            payload.standoff_m = overrideStandoff ?? standoffM
+            payload.cooldown_seconds = overrideCooldown ?? autoCooldownS
+        }
+        await postRobotControl('mode', payload)
     }
 
     const goalPixel =
@@ -1058,6 +1140,7 @@ export default function RobotMap({
                 setControlMessage(
                     `Placed ${targetNodeId} at (${world.x.toFixed(2)}m, ${world.y.toFixed(2)}m) on ${map.map_id}`
                 )
+                onNodesChanged?.()
             } catch (err) {
                 setControlError(String(err))
             } finally {
@@ -1074,23 +1157,84 @@ export default function RobotMap({
         setPickGoalMode(false)
     }
 
+    async function removePlacedNode(nodeIdToRemove: string) {
+        if (controlBusy || !nodeIdToRemove) return
+        setControlBusy(true)
+        setControlError('')
+        setControlMessage('')
+        try {
+            const res = await fetch(
+                `/api/nodes/${encodeURIComponent(nodeIdToRemove)}/placement`,
+                {
+                    method: 'DELETE',
+                    cache: 'no-store'
+                }
+            )
+            const data = await res.json().catch(() => null)
+            if (!res.ok) {
+                throw new Error(
+                    data?.detail ? String(data.detail) : `HTTP ${res.status}`
+                )
+            }
+            setControlMessage(`Removed ${nodeIdToRemove} from map`)
+            onNodesChanged?.()
+        } catch (err) {
+            setControlError(String(err))
+        } finally {
+            setControlBusy(false)
+        }
+    }
+
+    async function clearAllPlacedNodes() {
+        if (controlBusy) return
+        setControlBusy(true)
+        setControlError('')
+        setControlMessage('')
+        try {
+            const res = await fetch('/api/nodes/placements', {
+                method: 'DELETE',
+                cache: 'no-store'
+            })
+            const data = await res.json().catch(() => null)
+            if (!res.ok) {
+                throw new Error(
+                    data?.detail ? String(data.detail) : `HTTP ${res.status}`
+                )
+            }
+            setControlMessage(
+                `Cleared ${data?.cleared_count ?? 0} placed node(s) from map`
+            )
+            onNodesChanged?.()
+        } catch (err) {
+            setControlError(String(err))
+        } finally {
+            setControlBusy(false)
+        }
+    }
+
+    const activePlaceNodeId = placeNodeId || nodes[0]?.node_id || ''
+    const activePlaceNodeObj = nodes.find((n) => n.node_id === activePlaceNodeId)
+    const activePlaceNodeIsPlaced = Boolean(
+        activePlaceNodeObj &&
+        activePlaceNodeObj.map_x != null &&
+        activePlaceNodeObj.map_y != null
+    )
+    const anyNodePlaced = nodes.some(
+        (n) => n.map_x != null && n.map_y != null
+    )
+
     return (
         <section className="card fs-map-panel">
             <div className="fs-map-header">
-                <div>
-                    <h2>LiDAR / SLAM Map</h2>
-                    <p className="muted">
-                        FIRE SCOUT — Robot Mapping &amp; Live Pose Alignment
-                    </p>
-                </div>
+                <h2>LiDAR / SLAM Map</h2>
 
                 <span className="fs-map-status">
                     {map?.available
                         ? map.source === 'demo'
                             ? 'DEMO MAP'
                             : map.source === 'ros2_live_slam'
-                                ? 'LIVE SLAM MAP'
-                                : 'ROS MAP LOADED'
+                                ? 'LIVE SLAM'
+                                : 'ROS MAP'
                         : 'WAITING FOR MAP'}
                 </span>
             </div>
@@ -1110,6 +1254,17 @@ export default function RobotMap({
                         <span className={`fs-robot-badge pose-${poseBadgeClass}`}>
                             POSE: {robot ? robot.pose_status.toUpperCase() : 'UNAVAILABLE'}
                         </span>
+                        {isAutoAlertMode && (
+                            <span
+                                className={`fs-robot-badge ${
+                                    alertingNodes.length > 0 ? 'offline' : 'pose-stale'
+                                }`}
+                            >
+                                {alertingNodes.length > 0
+                                    ? `MODE 3: ALERT (${alertingNodes.length})`
+                                    : 'MODE 3: AUTO RESPONSE ARMED'}
+                            </span>
+                        )}
                         {robot?.collision?.monitor_active && (
                             <span
                                 className={`fs-robot-badge ${
@@ -1129,7 +1284,7 @@ export default function RobotMap({
                         )}
                     </div>
 
-                    {robot && (
+                    {robot && robot.pose_reason !== 'ok' && (
                         <span className="fs-robot-live-reason">
                             {formatPoseReason(robot.pose_reason)}
                         </span>
@@ -1151,76 +1306,18 @@ export default function RobotMap({
                 {robot && (
                     <div className="fs-robot-live-grid">
                         <div>
-                            <span>Heartbeat</span>
-                            <strong>{formatAge(robot.heartbeat_age_seconds)}</strong>
-                        </div>
-
-                        <div>
-                            <span>TF Status</span>
-                            <strong>
-                                {robot.tf_status ?? 'unknown'}
-                                {robot.tf_age_seconds != null
-                                    ? ` (${robot.tf_age_seconds.toFixed(2)}s)`
-                                    : ''}
-                            </strong>
-                        </div>
-
-                        <div>
-                            <span>Pose Age</span>
-                            <strong>{formatAge(robot.pose_age_seconds)}</strong>
-                        </div>
-
-                        <div>
-                            <span>World Pose (map)</span>
+                            <span>Position (map)</span>
                             <strong>
                                 {robot.pose
-                                    ? `x=${robot.pose.x.toFixed(2)}m, y=${robot.pose.y.toFixed(2)}m`
+                                    ? `${robot.pose.x.toFixed(2)}m, ${robot.pose.y.toFixed(2)}m`
                                     : 'Unavailable'}
                             </strong>
                         </div>
 
                         <div>
-                            <span>Heading (yaw)</span>
+                            <span>Heading</span>
                             <strong>
-                                {robot.pose && yawDeg != null
-                                    ? `${robot.pose.yaw.toFixed(2)} rad (${yawDeg.toFixed(1)}°)`
-                                    : '--'}
-                            </strong>
-                        </div>
-
-                        <div>
-                            <span>Map Alignment</span>
-                            <strong>
-                                {!map?.available
-                                    ? 'Waiting for map'
-                                    : !robotAlignment
-                                        ? 'No pose'
-                                        : !robotAlignment.frameMatch
-                                            ? `Frame mismatch (${robot.pose?.frame_id} ≠ ${map.frame_id})`
-                                            : !robotAlignment.inBounds
-                                                ? `Out of bounds (${robotAlignment.pixel.x.toFixed(0)}, ${robotAlignment.pixel.y.toFixed(0)} px)`
-                                                : isDemoMap && robot.pose_status !== 'fresh'
-                                                    ? 'Demo map active (stale real pose hidden)'
-                                                    : `(${robotAlignment.pixel.x.toFixed(1)}, ${robotAlignment.pixel.y.toFixed(1)}) px`}
-                            </strong>
-                        </div>
-                        <div>
-                            <span>LiDAR Obstacles</span>
-                            <strong>
-                                {!robot.obstacles || robot.obstacles.status === 'unavailable'
-                                    ? 'No scan'
-                                    : robot.obstacles.status === 'fresh'
-                                        ? `${robot.obstacles.point_count} pts (LIVE)`
-                                        : 'Stale'}
-                            </strong>
-                        </div>
-
-                        <div>
-                            <span>Robot Size</span>
-                            <strong>
-                                {Math.round(ROBOT_WIDTH_M * 100)}×
-                                {Math.round(ROBOT_LENGTH_M * 100)}×
-                                {Math.round(ROBOT_HEIGHT_M * 100)} cm
+                                {yawDeg != null ? `${yawDeg.toFixed(0)}°` : '--'}
                             </strong>
                         </div>
                     </div>
@@ -1307,9 +1404,20 @@ export default function RobotMap({
                     {!canControl ? (
                         <>
                             <div className="fs-readonly-notice">
-                                Chế độ chỉ xem (<strong>Viewer</strong>) — chỉ tài khoản{' '}
-                                <strong>Operator</strong> mới có quyền điều khiển robot, gửi
-                                Waypoints hoặc bấm E-STOP.
+                                <span>
+                                    Read-only mode (<strong>Viewer</strong>) — sign in as{' '}
+                                    <strong>Operator</strong> to drive robot, dispatch
+                                    Waypoints, or trigger E-STOP.
+                                </span>
+                                {onRequestOperatorLogin && (
+                                    <button
+                                        type="button"
+                                        className="fs-btn-ctrl primary"
+                                        onClick={onRequestOperatorLogin}
+                                    >
+                                        Operator Login
+                                    </button>
+                                )}
                             </div>
                             {estopActive && (
                                 <div className="fs-estop-banner">
@@ -1344,7 +1452,7 @@ export default function RobotMap({
                                 disabled={controlBusy}
                                 onClick={() => void switchControlMode('AUTO_NODE_NAV')}
                             >
-                                Mode 1: Auto Nav to Node
+                                Mode 1: Auto Nav
                             </button>
 
                             <button
@@ -1353,7 +1461,16 @@ export default function RobotMap({
                                 disabled={controlBusy}
                                 onClick={() => void switchControlMode('MANUAL_WASD')}
                             >
-                                Mode 2: Manual WASD Teleop
+                                Mode 2: Manual WASD
+                            </button>
+
+                            <button
+                                type="button"
+                                className={`fs-mode-btn ${isAutoAlertMode ? 'active-alert' : ''}`}
+                                disabled={controlBusy}
+                                onClick={() => void switchControlMode('AUTO_ALERT_RESPONSE')}
+                            >
+                                Mode 3: Auto Fire/Gas Response
                             </button>
                         </div>
 
@@ -1452,6 +1569,10 @@ export default function RobotMap({
                                                 setStandoffM(Number(e.target.value))
                                             }
                                         >
+                                            <option value={0.0}>0.0 m (Exact node)</option>
+                                            <option value={0.1}>0.1 m (Default)</option>
+                                            <option value={0.3}>0.3 m</option>
+                                            <option value={0.5}>0.5 m</option>
                                             <option value={0.6}>0.6 m</option>
                                             <option value={0.8}>0.8 m</option>
                                             <option value={1.0}>1.0 m</option>
@@ -1468,7 +1589,7 @@ export default function RobotMap({
                                             void postRobotControl('navigate-to-node', {
                                                 node_id: selectedNavNode.node_id,
                                                 standoff_m: standoffM,
-                                                command_type: 'NAVIGATE_AND_INSPECT'
+                                                command_type: 'NAVIGATE_WAYPOINTS'
                                             })
                                         }}
                                     >
@@ -1601,6 +1722,26 @@ export default function RobotMap({
                                                 ? 'Click Map to Place ESP32...'
                                                 : 'Place ESP32 on Map'}
                                         </button>
+
+                                        <button
+                                            type="button"
+                                            className="fs-btn-ctrl"
+                                            disabled={controlBusy || !activePlaceNodeIsPlaced}
+                                            onClick={() =>
+                                                void removePlacedNode(activePlaceNodeId)
+                                            }
+                                        >
+                                            Remove Node
+                                        </button>
+
+                                        <button
+                                            type="button"
+                                            className="fs-btn-ctrl"
+                                            disabled={controlBusy || !anyNodePlaced}
+                                            onClick={() => void clearAllPlacedNodes()}
+                                        >
+                                            Clear All Nodes
+                                        </button>
                                     </>
                                 )}
                             </div>
@@ -1724,6 +1865,130 @@ export default function RobotMap({
                                 </div>
                             )}
                         </>
+                    )}
+
+                    {/* MODE 3: AUTONOMOUS FIRE / GAS ALERT RESPONSE */}
+                    {isAutoAlertMode && (
+                        <div className="fs-auto-alert-panel">
+                            <div className="fs-auto-alert-head">
+                                <strong>
+                                    Autonomous Alert Response Armed
+                                </strong>
+                                <span className="muted">
+                                    Monitoring {placedNodesCount} placed ESP32 node(s) ·
+                                    Triggers on <strong>Possible Fire</strong> or{' '}
+                                    <strong>Possible Gas Leak</strong>
+                                </span>
+                            </div>
+
+                            {alertingNodes.length > 0 ? (
+                                <div className="fs-estop-banner">
+                                    ACTIVE ALERT:{' '}
+                                    {alertingNodes
+                                        .map((n) => {
+                                            const placed =
+                                                n.map_x != null && n.map_y != null
+                                            return `${n.node_id} (${n.fire_assessment?.label}${
+                                                placed ? '' : ' — NOT ON MAP'
+                                            })`
+                                        })
+                                        .join(', ')}
+                                </div>
+                            ) : (
+                                <p className="muted fs-ctrl-msg">
+                                    Standby — robot will automatically navigate and
+                                    inspect as soon as any placed node reports Possible
+                                    Fire or Possible Gas Leak.
+                                </p>
+                            )}
+
+                            <div className="fs-robot-controls-row">
+                                <label className="fs-inline-field">
+                                    Standoff
+                                    <select
+                                        className="fs-btn-ctrl"
+                                        value={
+                                            robot?.control?.auto_alert?.standoff_m ??
+                                            standoffM
+                                        }
+                                        disabled={controlBusy}
+                                        onChange={(e) => {
+                                            const next = Number(e.target.value)
+                                            setStandoffM(next)
+                                            void switchControlMode(
+                                                'AUTO_ALERT_RESPONSE',
+                                                true,
+                                                next,
+                                                undefined
+                                            )
+                                        }}
+                                    >
+                                        <option value={0.0}>0.0 m (Exact node)</option>
+                                        <option value={0.1}>0.1 m (Default)</option>
+                                        <option value={0.3}>0.3 m</option>
+                                        <option value={0.5}>0.5 m</option>
+                                        <option value={0.6}>0.6 m</option>
+                                        <option value={0.8}>0.8 m</option>
+                                        <option value={1.0}>1.0 m</option>
+                                        <option value={1.2}>1.2 m</option>
+                                    </select>
+                                </label>
+
+                                <label className="fs-inline-field">
+                                    Cooldown
+                                    <select
+                                        className="fs-btn-ctrl"
+                                        value={
+                                            robot?.control?.auto_alert?.cooldown_seconds ??
+                                            autoCooldownS
+                                        }
+                                        disabled={controlBusy}
+                                        onChange={(e) => {
+                                            const next = Number(e.target.value)
+                                            setAutoCooldownS(next)
+                                            void switchControlMode(
+                                                'AUTO_ALERT_RESPONSE',
+                                                true,
+                                                undefined,
+                                                next
+                                            )
+                                        }}
+                                    >
+                                        <option value={15}>15 s</option>
+                                        <option value={30}>30 s</option>
+                                        <option value={60}>60 s</option>
+                                    </select>
+                                </label>
+
+                                <button
+                                    type="button"
+                                    className="fs-btn-ctrl"
+                                    disabled={controlBusy || !robot?.is_online}
+                                    onClick={() => void postRobotControl('cancel')}
+                                >
+                                    Cancel Goal
+                                </button>
+
+                                <button
+                                    type="button"
+                                    className="fs-btn-ctrl"
+                                    disabled={controlBusy || !robot?.is_online}
+                                    onClick={() => void postRobotControl('inspect', {})}
+                                >
+                                    Inspect Here (LiDAR)
+                                </button>
+                            </div>
+
+                            {robot?.control?.auto_alert?.last_node_id && (
+                                <p className="muted fs-ctrl-msg">
+                                    Last auto-dispatch:{' '}
+                                    <strong>
+                                        {robot.control.auto_alert.last_node_id}
+                                    </strong>{' '}
+                                    ({robot.control.auto_alert.last_state})
+                                </p>
+                            )}
+                        </div>
                     )}
 
                     {/* MODE 2: SPECIAL MANUAL WASD TELEOP */}
@@ -1973,12 +2238,12 @@ export default function RobotMap({
                     <h3>No SLAM map available</h3>
 
                     <p>
-                        Raspberry Pi 5 chưa cung cấp bản đồ.
+                        Raspberry Pi 5 has not published a map yet.
                     </p>
 
                     <p className="muted">
-                        Dashboard đã sẵn sàng hiển thị bản đồ
-                        sau khi được lưu vào FIRE SCOUT Server.
+                        The dashboard will display the SLAM map automatically
+                        once it is received by the FIRE SCOUT server.
                     </p>
                 </div>
             )}
@@ -1987,26 +2252,14 @@ export default function RobotMap({
                 <>
                     <div className="fs-map-toolbar">
                         <span>
-                            Frame: <strong>{map.frame_id}</strong>
-                        </span>
-
-                        <span>
-                            Resolution:{' '}
-                            <strong>{map.resolution} m/px</strong>
-                        </span>
-
-                        <span>
-                            Origin:{' '}
-                            <strong>
-                                ({map.origin[0].toFixed(2)}, {map.origin[1].toFixed(2)}, {map.origin[2].toFixed(2)})
-                            </strong>
+                            <strong>{map.map_id}</strong> · {markers.length} node(s)
                         </span>
 
                         <div className="fs-map-zoom">
                             <button
                                 type="button"
                                 onClick={() =>
-                                    setZoom((v) => Math.max(25, v - 25))
+                                    applyZoom(zoom > 200 ? zoom - 50 : zoom - 25)
                                 }
                             >
                                 −
@@ -2017,7 +2270,7 @@ export default function RobotMap({
                             <button
                                 type="button"
                                 onClick={() =>
-                                    setZoom((v) => Math.min(400, v + 25))
+                                    applyZoom(zoom >= 200 ? zoom + 50 : zoom + 25)
                                 }
                             >
                                 +
@@ -2025,7 +2278,7 @@ export default function RobotMap({
 
                             <button
                                 type="button"
-                                onClick={() => setZoom(100)}
+                                onClick={() => applyZoom(100)}
                             >
                                 Fit
                             </button>
@@ -2036,10 +2289,25 @@ export default function RobotMap({
                             >
                                 {showObstacles ? 'LiDAR: ON' : 'LiDAR: OFF'}
                             </button>
+
+                            <button
+                                type="button"
+                                onClick={() =>
+                                    setNodeOverlayMode((m) =>
+                                        m === 'alerts' ? 'full' : m === 'full' ? 'minimal' : 'alerts'
+                                    )
+                                }
+                            >
+                                {nodeOverlayMode === 'alerts'
+                                    ? 'Map Labels: Alerts'
+                                    : nodeOverlayMode === 'full'
+                                        ? 'Map Labels: Full'
+                                        : 'Map Labels: Minimal'}
+                            </button>
                         </div>
                     </div>
 
-                    <div className="fs-map-viewport">
+                    <div className="fs-map-viewport" ref={viewportRef}>
                         <div
                             className="fs-map-canvas"
                             style={{ width: canvasWidthStyle }}
@@ -2082,34 +2350,58 @@ export default function RobotMap({
                                     </g>
                                 )}
 
-                                {markers.map(({ node, x, y }) => (
-                                    <g key={node.node_id}>
-                                        <circle
-                                            cx={x}
-                                            cy={y}
-                                            r={markerRadius}
-                                            fill={
-                                                node.current_status === 'online'
+                                {markers.map(({ node, x, y }) => {
+                                    const sev = node.fire_assessment?.severity
+                                    const isAlert = sev === 'danger' || sev === 'warning'
+                                    const dotColor =
+                                        sev === 'danger'
+                                            ? '#ef4444'
+                                            : sev === 'warning'
+                                                ? '#f59e0b'
+                                                : node.current_status === 'online'
                                                     ? '#22c55e'
-                                                    : '#f97316'
-                                            }
-                                            stroke="#ffffff"
-                                            strokeWidth={Math.max(0.25, markerRadius * 0.25)}
-                                        />
-
-                                        <text
-                                            x={x + markerRadius * 1.4}
-                                            y={y - markerRadius * 0.5}
-                                            fill="#38bdf8"
-                                            fontSize={labelFontSize}
-                                            stroke="#0b1220"
-                                            strokeWidth={labelStrokeWidth}
-                                            paintOrder="stroke"
-                                        >
-                                            {node.node_id}
-                                        </text>
-                                    </g>
-                                ))}
+                                                    : '#94a3b8'
+                                    const shortTag = node.node_id.replace(/^firescout_node_/, 'N')
+                                    const showSvgLabel =
+                                        nodeOverlayMode === 'minimal' ||
+                                        (nodeOverlayMode === 'alerts' && !isAlert)
+                                    return (
+                                        <g key={node.node_id}>
+                                            {isAlert && (
+                                                <circle
+                                                    cx={x}
+                                                    cy={y}
+                                                    r={markerRadius * 1.9}
+                                                    fill="none"
+                                                    stroke={dotColor}
+                                                    strokeOpacity={0.65}
+                                                    strokeWidth={Math.max(0.25, markerRadius * 0.25)}
+                                                />
+                                            )}
+                                            <circle
+                                                cx={x}
+                                                cy={y}
+                                                r={markerRadius}
+                                                fill={dotColor}
+                                                stroke="#ffffff"
+                                                strokeWidth={Math.max(0.25, markerRadius * 0.25)}
+                                            />
+                                            {showSvgLabel && (
+                                                <text
+                                                    x={x + markerRadius * 1.35}
+                                                    y={y + labelFontSize * 0.3}
+                                                    fill="#e2e8f0"
+                                                    fontSize={labelFontSize * 0.85}
+                                                    stroke="#0b1220"
+                                                    strokeWidth={labelStrokeWidth}
+                                                    paintOrder="stroke"
+                                                >
+                                                    {shortTag}
+                                                </text>
+                                            )}
+                                        </g>
+                                    )
+                                })}
 
                                 {/* AMCL INITIAL POSE PIN */}
                                 {initialPosePixel && initialPoseTarget && (
@@ -2262,7 +2554,7 @@ export default function RobotMap({
                                             <line
                                                 x1={robotLenPx * 0.5}
                                                 y1={0}
-                                                x2={robotLenPx * 0.5 + 0.15 / resolution}
+                                                x2={robotLenPx * 0.5 + robotHeadingRayPx}
                                                 y2={0}
                                                 stroke={
                                                     robot.pose_status === 'fresh'
@@ -2308,19 +2600,21 @@ export default function RobotMap({
                                         </g>
 
                                         <text
-                                            x={robotLenPx * 0.7}
-                                            y={-robotWidPx * 0.45}
+                                            x={robotLenPx * 0.65}
+                                            y={-robotWidPx * 0.35}
                                             fill={
                                                 robot.pose_status === 'fresh'
                                                     ? '#34d399'
                                                     : '#fbbf24'
                                             }
-                                            fontSize={labelFontSize}
+                                            fontSize={robotLabelFontSize}
                                             stroke="#0b1220"
-                                            strokeWidth={labelStrokeWidth}
+                                            strokeWidth={robotLabelStrokeWidth}
                                             paintOrder="stroke"
                                         >
-                                            {robot.robot_id} ({robot.pose_status === 'fresh' ? 'LIVE' : 'STALE'})
+                                            {robot.pose_status === 'fresh'
+                                                ? robot.robot_id
+                                                : `${robot.robot_id} (stale)`}
                                         </text>
                                     </g>
                                 )}
@@ -2341,59 +2635,119 @@ export default function RobotMap({
                                             strokeWidth={Math.max(0.25, robotWidPx * 0.08)}
                                         />
                                         <text
-                                            x={robotLenPx * 0.7}
-                                            y={labelFontSize * 0.35}
+                                            x={robotLenPx * 0.65}
+                                            y={robotLabelFontSize * 0.35}
                                             fill="#60a5fa"
-                                            fontSize={labelFontSize}
+                                            fontSize={robotLabelFontSize}
                                             stroke="#0b1220"
-                                            strokeWidth={labelStrokeWidth}
+                                            strokeWidth={robotLabelStrokeWidth}
                                             paintOrder="stroke"
                                         >
-                                            ROBOT (DEMO)
+                                            robot (demo)
                                         </text>
                                     </g>
                                 )}
                             </svg>
+
+                            {nodeOverlayMode !== 'minimal' && markers.length > 0 && (
+                                <div className="fs-node-overlay-layer" aria-label="ESP32 node map alerts">
+                                    {markers.map(({ node, x, y }) => {
+                                        const assess = node.fire_assessment
+                                        const sev = assess?.severity ?? 'uncertain'
+                                        const isAlert = sev === 'danger' || sev === 'warning'
+                                        if (nodeOverlayMode === 'alerts' && !isAlert) {
+                                            return null
+                                        }
+
+                                        const leftPct = (x / map.width) * 100
+                                        const topPct = (y / map.height) * 100
+                                        const alignLeft = leftPct > 65
+                                        const reading = node.latest_reading
+                                        const shortTag = node.node_id.replace(/^firescout_node_/, 'N')
+                                        const mq2V = reading
+                                            ? (reading.mq2_voltage != null
+                                                ? reading.mq2_voltage
+                                                : (reading.mq2_raw / 4095) * 3.3)
+                                            : null
+
+                                        return (
+                                            <div
+                                                key={node.node_id}
+                                                className={`fs-map-node-card ${
+                                                    nodeOverlayMode === 'alerts' ? 'compact-alert' : ''
+                                                } sev-${sev} ${alignLeft ? 'align-left' : 'align-right'}`}
+                                                style={{
+                                                    left: `${leftPct}%`,
+                                                    top: `${topPct}%`
+                                                }}
+                                            >
+                                                <div className="fs-map-node-head">
+                                                    <strong>{shortTag}</strong>
+                                                    <span className={`fs-map-node-tag sev-${sev}`}>
+                                                        {assess?.label ?? 'Uncertain'}
+                                                    </span>
+                                                </div>
+                                                {nodeOverlayMode === 'full' && (
+                                                    <div className="fs-map-node-metrics">
+                                                        {reading ? (
+                                                            <>
+                                                                <span>{reading.temperature_c.toFixed(1)}°C</span>
+                                                                <span>·</span>
+                                                                <span>{reading.humidity_pct.toFixed(0)}%</span>
+                                                                <span>·</span>
+                                                                <span>{mq2V != null ? `${mq2V.toFixed(2)}V` : '--'}</span>
+                                                            </>
+                                                        ) : (
+                                                            <span>No sensor data</span>
+                                                        )}
+                                                    </div>
+                                                )}
+                                            </div>
+                                        )
+                                    })}
+                                </div>
+                            )}
                         </div>
                     </div>
 
+                    {markers.length > 0 && (
+                        <div className="fs-placed-nodes-strip" aria-label="Placed ESP32 nodes telemetry">
+                            {markers.map(({ node }) => {
+                                const reading = node.latest_reading
+                                const assess = node.fire_assessment
+                                const sev = assess?.severity ?? 'uncertain'
+                                const shortTag = node.node_id.replace(/^firescout_node_/, 'N')
+                                const mq2V = reading
+                                    ? (reading.mq2_voltage != null
+                                        ? reading.mq2_voltage
+                                        : (reading.mq2_raw / 4095) * 3.3)
+                                    : null
+
+                                return (
+                                    <div key={node.node_id} className={`fs-placed-node-chip sev-${sev}`}>
+                                        <strong>{shortTag}</strong>
+                                        <span className={`fs-map-node-tag sev-${sev}`}>
+                                            {assess?.label ?? 'Uncertain'}
+                                        </span>
+                                        <span className="fs-placed-node-vals">
+                                            {reading
+                                                ? `${reading.temperature_c.toFixed(1)}°C · ${reading.humidity_pct.toFixed(0)}% · ${mq2V != null ? `${mq2V.toFixed(2)}V` : '--'}`
+                                                : 'No data'}
+                                        </span>
+                                    </div>
+                                )
+                            })}
+                        </div>
+                    )}
+
                     <div className="fs-map-details">
                         <span>
-                            Map: <strong>{map.map_id}</strong>
-                        </span>
-
-                        <span>
-                            Size: {map.width} × {map.height} px
-                        </span>
-
-                        <span>
-                            ESP32 placed: {markers.length}
-                        </span>
-
-                        <span>
                             Updated:{' '}
-                            {new Date(map.updated_at).toLocaleString('vi-VN')}
+                            {new Date(map.updated_at).toLocaleTimeString('en-GB')}
                         </span>
                     </div>
-
-                    <p className="fs-map-note">
-                        Green dot: Node Online · Orange dot: Node Offline ·
-                        Red dots: Live LiDAR obstacles (/scan) ·
-                        Emerald arrow: Robot Live (TF2) · Amber dashed arrow: Robot Stale ·
-                        Blue arrow: Simulated Demo Robot.
-                    </p>
                 </>
             )}
-
-            <div className="fs-map-footer">
-                <span>Map poll: 3s · Robot poll: 2s</span>
-                <span>
-                    Robot pose:{' '}
-                    {robot
-                        ? `${robot.connection_status} · ${robot.pose_status.toUpperCase()} (${formatPoseReason(robot.pose_reason)})`
-                        : 'No live data'}
-                </span>
-            </div>
         </section>
     )
 }

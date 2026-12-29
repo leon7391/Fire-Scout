@@ -12,6 +12,7 @@
 #define MQ2_PIN 36
 
 const unsigned long SENSOR_INTERVAL = 2000;
+const unsigned long MQ2_SAMPLE_INTERVAL = 100;
 const unsigned long HEARTBEAT_INTERVAL = 2000;
 const unsigned long WIFI_RETRY_INTERVAL = 10000;
 const unsigned long MQTT_RETRY_INTERVAL = 5000;
@@ -23,6 +24,7 @@ WiFiClient network;
 MQTTClient mqtt(512);
 
 unsigned long lastSensorTime = 0;
+unsigned long lastMQ2SampleTime = 0;
 unsigned long lastHeartbeatTime = 0;
 unsigned long lastWiFiTry = 0;
 unsigned long lastMQTTTry = 0;
@@ -34,22 +36,59 @@ char bootId[16] = {0};
 
 bool sht31Ready = false;
 
-// ADC average voltage function
-const uint8_t MQ2_ADC_SAMPLES = 5;
+// Continuous ADC_11db sampling (0 - 3.3V range) in 2-second window
+// to capture fast gas bursts without missing between 2s telemetry publishes.
+const uint8_t MQ2_BURST_SAMPLES = 4;
 
-float readMQ2Voltage();
+float mq2WindowSumV = 0.0f;
+float mq2WindowMinV = 99.0f;
+float mq2WindowPeakV = 0.0f;
+uint16_t mq2WindowLastRaw = 0;
+uint16_t mq2WindowCount = 0;
 
-float readMQ2Voltage()
+float readMQ2SampleVoltage()
 {
   uint32_t sumMv = 0;
-
-  for (uint8_t i = 0; i < MQ2_ADC_SAMPLES; i++)
+  for (uint8_t i = 0; i < MQ2_BURST_SAMPLES; i++)
   {
     sumMv += analogReadMilliVolts(MQ2_PIN);
-    delay(2);
+    delay(1);
+  }
+  mq2WindowLastRaw = analogRead(MQ2_PIN);
+  return (static_cast<float>(sumMv) / MQ2_BURST_SAMPLES) / 1000.0f;
+}
+
+void sampleMQ2Window()
+{
+  float v = readMQ2SampleVoltage();
+  mq2WindowSumV += v;
+  if (v < mq2WindowMinV)
+    mq2WindowMinV = v;
+  if (v > mq2WindowPeakV)
+    mq2WindowPeakV = v;
+  mq2WindowCount++;
+}
+
+void consumeMQ2Window(float &reportV, float &avgV, float &minV, float &peakV, uint16_t &count)
+{
+  if (mq2WindowCount == 0)
+  {
+    sampleMQ2Window();
   }
 
-  return (static_cast<float>(sumMv) / MQ2_ADC_SAMPLES) / 1000.0f;
+  count = mq2WindowCount;
+  avgV = mq2WindowSumV / static_cast<float>(count);
+  minV = mq2WindowMinV;
+  peakV = mq2WindowPeakV;
+
+  // Report peak when a rapid gas puff occurred during the 2s window;
+  // otherwise report the smooth multi-sample average.
+  reportV = (peakV - avgV >= 0.05f) ? peakV : avgV;
+
+  mq2WindowSumV = 0.0f;
+  mq2WindowMinV = 99.0f;
+  mq2WindowPeakV = 0.0f;
+  mq2WindowCount = 0;
 }
 
 // WIFI CONNECTION
@@ -170,16 +209,27 @@ void maintainSHT31()
 // READ AND PUBLISH TELEMETRY
 void publishTelemetry()
 {
+  float mq2Voltage = 0.0f;
+  float mq2Avg = 0.0f;
+  float mq2Min = 0.0f;
+  float mq2Peak = 0.0f;
+  uint16_t mq2Samples = 0;
+  consumeMQ2Window(mq2Voltage, mq2Avg, mq2Min, mq2Peak, mq2Samples);
+
   if (!sht31Ready)
   {
-    Serial.println("[SENSOR] SHT31 unavailable");
+    Serial.printf(
+        "[SENSOR] SHT31 unavailable | MQ2: %.3f V (avg=%.3f min=%.3f peak=%.3f n=%u)\n",
+        mq2Voltage,
+        mq2Avg,
+        mq2Min,
+        mq2Peak,
+        (unsigned)mq2Samples);
     return;
   }
 
   float temperature = sht31.readTemperature();
   float humidity = sht31.readHumidity();
-
-  float mq2Voltage = readMQ2Voltage();
 
   if (
       !isfinite(temperature) ||
@@ -191,7 +241,11 @@ void publishTelemetry()
   {
     sht31Ready = false;
 
-    Serial.println("[SENSOR] Invalid SHT31 reading");
+    Serial.printf(
+        "[SENSOR] Invalid SHT31 reading | MQ2: %.3f V (avg=%.3f peak=%.3f)\n",
+        mq2Voltage,
+        mq2Avg,
+        mq2Peak);
     return;
   }
 
@@ -229,10 +283,15 @@ void publishTelemetry()
   }
 
   Serial.printf(
-      "[SENSOR] Temp: %.2f C | Hum: %.2f %% | MQ2: %.3f V\n",
+      "[SENSOR] Temp: %.2f C | Hum: %.2f %% | MQ2: %.3f V (raw=%u avg=%.3f min=%.3f peak=%.3f n=%u)\n",
       temperature,
       humidity,
-      mq2Voltage);
+      mq2Voltage,
+      (unsigned)mq2WindowLastRaw,
+      mq2Avg,
+      mq2Min,
+      mq2Peak,
+      (unsigned)mq2Samples);
 
   if (!mqtt.connected())
   {
@@ -313,8 +372,9 @@ void setup()
 
   Wire.begin(SDA_PIN, SCL_PIN);
 
+  pinMode(MQ2_PIN, INPUT);
   analogReadResolution(12);
-  analogSetPinAttenuation(MQ2_PIN, ADC_11db);
+  analogSetAttenuation(ADC_11db);
 
   snprintf(
       bootId,
@@ -367,6 +427,12 @@ void loop()
   }
 
   unsigned long now = millis();
+
+  if (now - lastMQ2SampleTime >= MQ2_SAMPLE_INTERVAL)
+  {
+    lastMQ2SampleTime = now;
+    sampleMQ2Window();
+  }
 
   if (now - lastSensorTime >= SENSOR_INTERVAL)
   {

@@ -1,8 +1,10 @@
 
+import asyncio
 import math
 import os
 import re
 
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -23,15 +25,51 @@ from .routes.demo_missions import router as demo_missions_router
 from .routes.demo_evidence import router as demo_evidence_router
 from .routes.demo_routes import router as demo_routes_router
 from .routes.demo_incidents import router as demo_incidents_router
-from .routes.robots import router as robots_router
+from .routes.robots import (
+    evaluate_auto_alert_dispatch,
+    fetch_robot_rows,
+    router as robots_router,
+)
 from .routes.guidance import router as guidance_router
 
 DASHBOARD_DIST_DIR = Path(__file__).resolve().parents[1] / "dashboard" / "dist"
 
+
+async def _auto_alert_response_loop():
+    while True:
+        try:
+            rows = fetch_robot_rows()
+            robot_ids = [r[0]["robot_id"] for r in rows] or ["robot01"]
+            for rid in robot_ids:
+                result = evaluate_auto_alert_dispatch(rid)
+                if result.get("dispatched"):
+                    print(
+                        f"[AUTO-RESPONSE] Dispatched {rid} -> {result['node_id']} "
+                        f"on {result['alert_label']} (cmd={result['command_id']})"
+                    )
+        except Exception as exc:
+            print(f"[AUTO-RESPONSE ERROR] {exc}")
+        await asyncio.sleep(2.0)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    task = asyncio.create_task(_auto_alert_response_loop())
+    try:
+        yield
+    finally:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+
 app = FastAPI(
     title="FIRE SCOUT API",
     description="Fire Monitoring and Robot Management",
-    version="1.0.0"
+    version="1.0.0",
+    lifespan=lifespan,
 )
 
 app.include_router(auth_router)
@@ -52,6 +90,19 @@ _PUBLIC_API_PATHS = {
     "/api/auth/me",
 }
 
+_OPERATOR_ONLY_READ_PATHS = (
+    "/api/events",
+    "/api/statistics",
+    "/api/alerts/active",
+)
+
+
+def _is_operator_only_read(path: str) -> bool:
+    return any(
+        path == prefix or path.startswith(prefix + "/")
+        for prefix in _OPERATOR_ONLY_READ_PATHS
+    )
+
 
 @app.middleware("http")
 async def enforce_rbac_middleware(request: Request, call_next):
@@ -62,7 +113,10 @@ async def enforce_rbac_middleware(request: Request, call_next):
         and request.method != "OPTIONS"
     ):
         try:
-            if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+            if (
+                request.method in ("POST", "PUT", "PATCH", "DELETE")
+                or _is_operator_only_read(path)
+            ):
                 require_operator(request)
             else:
                 require_viewer_or_operator(request)
@@ -81,7 +135,7 @@ app.add_middleware(
         "http://127.0.0.1:5173"
     ],
     allow_credentials=True,
-    allow_methods=["GET", "POST"],
+    allow_methods=["GET", "POST", "DELETE"],
     allow_headers=["*"]
 )
 
@@ -256,8 +310,39 @@ def get_nodes():
 
     for node in nodes:
         node.update(calculate_node_states(node))
-
         node["current_status"] = node["connection_status"]
+
+        recent = fetch_all("""
+            SELECT *
+            FROM sensor_readings
+            WHERE node_id = :node_id
+            ORDER BY id DESC
+            LIMIT 20
+        """, {"node_id": node["node_id"]})
+
+        chronological = list(reversed(recent))
+        for item in chronological:
+            item["mq2_voltage"] = reading_mq2_voltage(item)
+
+        if chronological:
+            latest_item = chronological[-1]
+            node["latest_reading"] = {
+                "temperature_c": latest_item["temperature_c"],
+                "humidity_pct": latest_item["humidity_pct"],
+                "mq2_raw": latest_item["mq2_raw"],
+                "mq2_voltage": latest_item["mq2_voltage"],
+                "received_at": latest_item["received_at"],
+            }
+        else:
+            node["latest_reading"] = None
+
+        assessment = analyze_fire_condition(node, chronological)
+        node["fire_assessment"] = {
+            "state": assessment["state"],
+            "label": assessment["label"],
+            "severity": assessment["severity"],
+            "confidence": assessment["confidence"],
+        }
 
     return nodes
 
@@ -306,6 +391,33 @@ def set_node_placement(
         "map_frame": body.map_frame,
     })
 
+    return get_node_or_404(node_id)
+
+
+@app.delete("/api/nodes/placements")
+def clear_all_node_placements(request: Request):
+    require_operator(request)
+    cleared = execute_write("""
+        UPDATE sensor_nodes
+        SET map_id = NULL,
+            map_x = NULL,
+            map_y = NULL
+        WHERE map_x IS NOT NULL OR map_y IS NOT NULL OR map_id IS NOT NULL
+    """)
+    return {"status": "CLEARED", "cleared_count": cleared}
+
+
+@app.delete("/api/nodes/{node_id}/placement")
+def remove_node_placement(node_id: str, request: Request):
+    require_operator(request)
+    get_node_or_404(node_id)
+    execute_write("""
+        UPDATE sensor_nodes
+        SET map_id = NULL,
+            map_x = NULL,
+            map_y = NULL
+        WHERE node_id = :node_id
+    """, {"node_id": node_id})
     return get_node_or_404(node_id)
 
 

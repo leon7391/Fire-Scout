@@ -58,8 +58,10 @@ const EVENT_TYPES = [
   { value: '', label: 'All Events' },
   { value: 'temperature_suspicious', label: 'Temperature Suspicious' },
   { value: 'temperature_normalized', label: 'Temperature Normalized' },
-  { value: 'mq2_raw_suspicious', label: 'MQ-2 Suspicious' },
-  { value: 'mq2_raw_normalized', label: 'MQ-2 Normalized' },
+  { value: 'mq2_voltage_suspicious', label: 'MQ-2 Voltage Suspicious' },
+  { value: 'mq2_voltage_normalized', label: 'MQ-2 Voltage Normalized' },
+  { value: 'mq2_raw_suspicious', label: 'MQ-2 Raw Suspicious (Legacy)' },
+  { value: 'mq2_raw_normalized', label: 'MQ-2 Raw Normalized (Legacy)' },
   { value: 'node_online', label: 'Node Online' },
   { value: 'node_offline', label: 'Node Offline' },
 ]
@@ -90,7 +92,7 @@ function formatTime(value: string | null | undefined) {
 
   return Number.isNaN(date.getTime())
     ? value
-    : date.toLocaleString('vi-VN')
+    : date.toLocaleString('en-GB')
 }
 
 function formatNumber(
@@ -413,9 +415,8 @@ export default function EventMonitoring({ nodes }: Props) {
       </div>
 
       <p className="fs3-note">
-        Trạng thái cảnh báo được lưu từ lần đo gần nhất.
-        Node mất kết nối có thể giữ trạng thái cũ;
-        không được coi đây là kết quả đánh giá an toàn trực tiếp.
+        Alert states are retained from the latest sample. Disconnected nodes
+        may keep previous states; do not treat this as a live safety assessment.
       </p>
 
       {visibleAlerts.length === 0 ? (

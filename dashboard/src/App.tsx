@@ -14,10 +14,6 @@ import NodeOverview from './components/NodeOverview'
 import EventMonitoring from './components/EventMonitoring'
 import RobotMap from './components/RobotMap'
 import './index.css'
-import DemoMissionPanel from './components/DemoMissionPanel'
-import DemoMissionWorkflow from './components/DemoMissionWorkflow'
-import DemoIncidentPanel from './components/DemoIncidentPanel'
-import GuidancePanel from './components/GuidancePanel'
 import FireAssessmentPanel, {
   type FireAssessment,
 } from './components/FireAssessmentPanel'
@@ -36,6 +32,19 @@ type NodeInfo = {
   map_x?: number | null
   map_y?: number | null
   map_frame?: string | null
+  latest_reading?: {
+    temperature_c: number
+    humidity_pct: number
+    mq2_raw: number
+    mq2_voltage?: number | null
+    received_at: string
+  } | null
+  fire_assessment?: {
+    state: string
+    label: string
+    severity: 'normal' | 'warning' | 'danger' | 'uncertain'
+    confidence: number
+  } | null
 }
 
 type Reading = {
@@ -57,7 +66,7 @@ type Overview = {
 }
 
 type SensorKey = 'temperature_c' | 'humidity_pct' | 'mq2_raw'
-type TabId = 'robot' | 'sensors' | 'events' | 'simulation'
+type TabId = 'robot' | 'sensors' | 'events'
 
 async function getJSON<T>(url: string): Promise<T> {
   const response = await fetch(url)
@@ -77,7 +86,7 @@ async function getJSON<T>(url: string): Promise<T> {
 
 function formatTime(value?: string | null): string {
   if (!value) {
-    return 'Chưa có dữ liệu'
+    return 'No data'
   }
 
   const date = new Date(value)
@@ -86,7 +95,7 @@ function formatTime(value?: string | null): string {
     return value
   }
 
-  return date.toLocaleString('vi-VN')
+  return date.toLocaleString('en-GB')
 }
 
 function MetricCard({
@@ -123,7 +132,7 @@ function SensorChart({
       <h3>{title}</h3>
 
       {data.length === 0 ? (
-        <p className="muted">Chưa có dữ liệu lịch sử</p>
+        <p className="muted">No history data available</p>
       ) : (
         <div className="chart">
           <ResponsiveContainer width="100%" height="100%">
@@ -136,7 +145,7 @@ function SensorChart({
                 fontSize={11}
                 minTickGap={30}
                 tickFormatter={(value: string) =>
-                  new Date(value).toLocaleTimeString('vi-VN')
+                  new Date(value).toLocaleTimeString('en-GB')
                 }
               />
 
@@ -178,7 +187,9 @@ function SensorChart({
 export default function App() {
   const [authLoading, setAuthLoading] = useState(true)
   const [authRequired, setAuthRequired] = useState(true)
+  const [publicViewer, setPublicViewer] = useState(true)
   const [user, setUser] = useState<AuthUser | null>(null)
+  const [showLoginModal, setShowLoginModal] = useState(false)
 
   const [activeTab, setActiveTab] = useState<TabId>('robot')
   const [nodes, setNodes] = useState<NodeInfo[]>([])
@@ -189,10 +200,7 @@ export default function App() {
   const [assessment, setAssessment] = useState<FireAssessment | null>(null)
   const [error, setError] = useState<string>('')
   const [readingError, setReadingError] = useState<string>('')
-  const [selectedDemoMissionId, setSelectedDemoMissionId] = useState<
-    string | null
-  >(null)
-  const [evidenceRevision, setEvidenceRevision] = useState(0)
+  const [nodesRefreshTick, setNodesRefreshTick] = useState(0)
 
   useEffect(() => {
     let active = true
@@ -208,14 +216,17 @@ export default function App() {
         const data = (await res.json()) as {
           authenticated: boolean
           auth_required: boolean
+          public_viewer?: boolean
           user: AuthUser | null
         }
         if (!active) return
         setAuthRequired(Boolean(data.auth_required))
+        setPublicViewer(data.public_viewer !== false)
         setUser(data.authenticated ? data.user : null)
       } catch {
         if (!active) return
         setAuthRequired(true)
+        setPublicViewer(true)
         setUser(null)
       } finally {
         if (active) setAuthLoading(false)
@@ -235,15 +246,12 @@ export default function App() {
       })
     } finally {
       setUser(null)
-      setNodes([])
-      setOverview(null)
-      setLatest(null)
-      setHistory([])
-      setAssessment(null)
+      setActiveTab((prev) => (prev === 'events' ? 'robot' : prev))
     }
   }
 
-  const canLoadData = !authLoading && (!authRequired || user !== null)
+  const mustSignInToView = authRequired && !publicViewer && user === null
+  const canLoadData = !authLoading && !mustSignInToView
   const canControl = !authRequired || Boolean(user?.can_control)
 
   useEffect(() => {
@@ -275,7 +283,7 @@ export default function App() {
           setUser(null)
           return
         }
-        setError(`Không kết nối được FastAPI: ${msg}`)
+        setError(`Cannot connect to FastAPI: ${msg}`)
       }
     }
 
@@ -288,7 +296,7 @@ export default function App() {
       active = false
       clearInterval(timer)
     }
-  }, [canLoadData])
+  }, [canLoadData, nodesRefreshTick])
 
   useEffect(() => {
     if (!canLoadData || !selectedNode) {
@@ -343,7 +351,7 @@ export default function App() {
         setReadingError('')
       } catch (err) {
         if (!active) return
-        setReadingError(`Không tải được dữ liệu cảm biến: ${String(err)}`)
+        setReadingError(`Unable to load readings: ${String(err)}`)
       }
     }
 
@@ -361,12 +369,12 @@ export default function App() {
   if (authLoading) {
     return (
       <main className="login-page">
-        <p className="muted">Đang kiểm tra phiên đăng nhập...</p>
+        <p className="muted">Checking session...</p>
       </main>
     )
   }
 
-  if (authRequired && !user) {
+  if (mustSignInToView) {
     return <LoginScreen onSuccess={(loggedInUser) => setUser(loggedInUser)} />
   }
 
@@ -387,40 +395,35 @@ export default function App() {
             <span>FIRE SCOUT</span>
           </div>
 
-          <nav className="nav-tabs" aria-label="Điều hướng chính">
+          <nav className="nav-tabs" aria-label="Main navigation">
             <button
               type="button"
               className={`nav-tab ${activeTab === 'robot' ? 'active' : ''}`}
               onClick={() => setActiveTab('robot')}
             >
-              Robot &amp; Bản đồ
+              Robot &amp; Map
             </button>
             <button
               type="button"
               className={`nav-tab ${activeTab === 'sensors' ? 'active' : ''}`}
               onClick={() => setActiveTab('sensors')}
             >
-              Cảm biến &amp; Báo cháy
+              Sensors &amp; Fire
             </button>
-            <button
-              type="button"
-              className={`nav-tab ${activeTab === 'events' ? 'active' : ''}`}
-              onClick={() => setActiveTab('events')}
-            >
-              Sự kiện
-            </button>
-            <button
-              type="button"
-              className={`nav-tab ${activeTab === 'simulation' ? 'active' : ''}`}
-              onClick={() => setActiveTab('simulation')}
-            >
-              Điều phối &amp; Kịch bản
-            </button>
+            {canControl && (
+              <button
+                type="button"
+                className={`nav-tab ${activeTab === 'events' ? 'active' : ''}`}
+                onClick={() => setActiveTab('events')}
+              >
+                Events
+              </button>
+            )}
           </nav>
 
           <div className="topbar-meta">
             <span className="meta-chip">
-              Node:{' '}
+              Nodes:{' '}
               <strong>
                 {overview?.online_nodes ?? 0}/{overview?.total_nodes ?? 0}
               </strong>{' '}
@@ -430,7 +433,7 @@ export default function App() {
             {nodes.length > 0 && (
               <select
                 className="node-picker"
-                aria-label="Chọn node ESP32"
+                aria-label="Select ESP32 node"
                 value={selectedNode}
                 onChange={(e) => setSelectedNode(e.target.value)}
               >
@@ -442,20 +445,33 @@ export default function App() {
               </select>
             )}
 
-            {user && (
-              <div className="user-pill">
-                <span className={`role-tag role-${user.role}`}>
-                  {user.role === 'operator' ? 'Operator' : 'Viewer'}
-                </span>
+            <div className="user-pill">
+              <span
+                className={`role-tag ${
+                  canControl ? 'role-operator' : 'role-viewer'
+                }`}
+              >
+                {canControl ? 'Operator' : 'Viewer'}
+              </span>
+
+              {canControl ? (
                 <button
                   type="button"
                   className="logout-btn"
                   onClick={() => void handleLogout()}
                 >
-                  Đăng xuất
+                  Sign Out
                 </button>
-              </div>
-            )}
+              ) : (
+                <button
+                  type="button"
+                  className="login-trigger-btn"
+                  onClick={() => setShowLoginModal(true)}
+                >
+                  Operator Login
+                </button>
+              )}
+            </div>
           </div>
         </div>
       </header>
@@ -472,13 +488,13 @@ export default function App() {
                   <strong>{selectedNode || '--'}</strong>
                 </div>
                 <div className="strip-item">
-                  <span>Nhiệt độ</span>
+                  <span>Temp</span>
                   <strong>
                     {latest ? `${latest.temperature_c.toFixed(1)} °C` : '--'}
                   </strong>
                 </div>
                 <div className="strip-item">
-                  <span>Độ ẩm</span>
+                  <span>Humidity</span>
                   <strong>
                     {latest ? `${latest.humidity_pct.toFixed(1)} %` : '--'}
                   </strong>
@@ -501,11 +517,16 @@ export default function App() {
                 className="strip-link"
                 onClick={() => setActiveTab('sensors')}
               >
-                Chi tiết cảm biến →
+                Sensor Details →
               </button>
             </div>
 
-            <RobotMap nodes={nodes} canControl={canControl} />
+            <RobotMap
+              nodes={nodes}
+              canControl={canControl}
+              onRequestOperatorLogin={() => setShowLoginModal(true)}
+              onNodesChanged={() => setNodesRefreshTick((t) => t + 1)}
+            />
           </div>
         )}
 
@@ -514,9 +535,9 @@ export default function App() {
             <section className="card">
               <div className="node-heading">
                 <div>
-                  <h2>{selectedNode || 'Chưa chọn node'}</h2>
+                  <h2>{selectedNode || 'No Node Selected'}</h2>
                   <p className="muted">
-                    Cập nhật lần cuối: {formatTime(currentNode?.last_seen)}
+                    Last Seen: {formatTime(currentNode?.last_seen)}
                   </p>
                 </div>
 
@@ -531,31 +552,32 @@ export default function App() {
 
               <div className="sensor-grid">
                 <MetricCard
-                  label="Nhiệt độ (SHT31)"
+                  label="Temperature (SHT31)"
                   value={latest ? latest.temperature_c.toFixed(2) : '--'}
                   unit="°C"
                 />
 
                 <MetricCard
-                  label="Độ ẩm (SHT31)"
+                  label="Humidity (SHT31)"
                   value={latest ? latest.humidity_pct.toFixed(2) : '--'}
                   unit="%"
                 />
 
                 <MetricCard
-                  label="Điện áp MQ-2"
+                  label="MQ-2 Voltage"
                   value={mq2Voltage != null ? mq2Voltage.toFixed(3) : '--'}
                   unit="V (ADC 0–3.3 V)"
                 />
               </div>
 
               <p className="muted reading-time">
-                Bản ghi gần nhất: {formatTime(latest?.received_at)}
+                Last Reading: {formatTime(latest?.received_at)}
               </p>
 
               {currentNode?.telemetry_status !== 'fresh' && (
                 <p className="muted">
-                  Dữ liệu cảm biến chưa mới — giá trị hiển thị có thể đã cũ.
+                  Sensor telemetry is not fresh — displayed readings may be
+                  outdated.
                 </p>
               )}
 
@@ -571,14 +593,14 @@ export default function App() {
               <SensorChart
                 data={history}
                 field="temperature_c"
-                title="Biểu đồ nhiệt độ (°C)"
+                title="Temperature History (°C)"
                 color="#e06c75"
               />
 
               <SensorChart
                 data={history}
                 field="humidity_pct"
-                title="Biểu đồ độ ẩm (%)"
+                title="Humidity History (%)"
                 color="#60a5fa"
               />
             </section>
@@ -591,46 +613,27 @@ export default function App() {
           </div>
         )}
 
-        {activeTab === 'events' && (
+        {activeTab === 'events' && canControl && (
           <div className="workspace-stack">
             <EventMonitoring nodes={nodes} />
           </div>
         )}
 
-        {activeTab === 'simulation' && (
-          <div className="workspace-stack">
-            {!canControl && (
-              <div className="readonly-banner">
-                Tài khoản <strong>Viewer</strong> chỉ có quyền xem trạng thái
-                hiện tại — các nút phát lệnh / ghi kịch bản chỉ dành cho{' '}
-                <strong>Operator</strong>.
-              </div>
-            )}
-            <GuidancePanel />
-
-            <DemoIncidentPanel
-              onMissionSelected={setSelectedDemoMissionId}
-            />
-
-            <DemoMissionWorkflow
-              selectedMissionId={selectedDemoMissionId}
-              onEvidenceSubmitted={() => {
-                setEvidenceRevision((prev) => prev + 1)
-              }}
-            />
-
-            <DemoMissionPanel evidenceRevision={evidenceRevision} />
-          </div>
-        )}
-
         <footer className="app-footer">
           <span>FIRE SCOUT · DUT 2026</span>
-          <span>
-            FastAPI · Mosquitto MQTT · SQLite ({overview?.total_readings ?? 0}{' '}
-            bản ghi)
-          </span>
         </footer>
       </main>
+
+      {showLoginModal && (
+        <LoginScreen
+          modal
+          onClose={() => setShowLoginModal(false)}
+          onSuccess={(loggedInUser) => {
+            setUser(loggedInUser)
+            setShowLoginModal(false)
+          }}
+        />
+      )}
     </>
   )
 }

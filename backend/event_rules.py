@@ -27,6 +27,9 @@ def init_event_tables(db):
 
         CREATE INDEX IF NOT EXISTS idx_events_time
         ON system_events(created_at);
+
+        CREATE INDEX IF NOT EXISTS idx_events_node_time
+        ON system_events(node_id, created_at);
     """)
 
     # Compatible with preliminary V3 tables
@@ -84,7 +87,8 @@ def add_event(
 def evaluate_rule(
     db, node_id, rule_code, value, threshold,
     clear_margin, timestamp, epoch, reading_id,
-    is_simulated=False, required_samples=3
+    is_simulated=False, required_samples=3,
+    unit_label=""
 ):
     row = db.execute("""
         SELECT active, high_count, clear_count,
@@ -103,6 +107,8 @@ def evaluate_rule(
             high_count = 0
             clear_count = 0
 
+    suffix = f" ({threshold}{unit_label})" if unit_label else ""
+
     if value >= threshold:
         high_count = min(
             high_count + 1, required_samples
@@ -115,7 +121,7 @@ def evaluate_rule(
                 db, node_id,
                 f"{rule_code}_suspicious",
                 "warning",
-                "Experimental threshold exceeded",
+                f"Threshold exceeded{suffix} (synced with Fire Assessment)",
                 timestamp, value, threshold,
                 is_simulated=is_simulated,
                 reading_id=reading_id
@@ -133,7 +139,7 @@ def evaluate_rule(
                 db, node_id,
                 f"{rule_code}_normalized",
                 "info",
-                "Value returned below test threshold",
+                f"Value returned below threshold{suffix}",
                 timestamp, value, threshold,
                 is_simulated=is_simulated,
                 reading_id=reading_id
@@ -164,19 +170,33 @@ def evaluate_rule(
 def evaluate_telemetry(
     db, node_id, temp, mq2_raw,
     timestamp, epoch, reading_id,
-    is_simulated, temp_limit, mq2_limit
+    is_simulated, temp_limit, mq2_limit,
+    mq2_voltage=None, mq2_voltage_limit=None
 ):
     evaluate_rule(
         db, node_id, "temperature",
         temp, temp_limit, 2.0,
         timestamp, epoch, reading_id,
-        is_simulated
+        is_simulated,
+        unit_label=" C"
     )
 
-    evaluate_rule(
-        db, node_id, "mq2_raw",
-        mq2_raw, mq2_limit, 100,
-        timestamp, epoch, reading_id,
-        is_simulated
-    )
+    if mq2_voltage is not None and mq2_voltage_limit is not None:
+        evaluate_rule(
+            db, node_id, "mq2_voltage",
+            round(float(mq2_voltage), 4),
+            round(float(mq2_voltage_limit), 4),
+            0.15,
+            timestamp, epoch, reading_id,
+            is_simulated,
+            unit_label=" V"
+        )
+    else:
+        evaluate_rule(
+            db, node_id, "mq2_raw",
+            mq2_raw, mq2_limit, 150,
+            timestamp, epoch, reading_id,
+            is_simulated,
+            unit_label=" raw"
+        )
 

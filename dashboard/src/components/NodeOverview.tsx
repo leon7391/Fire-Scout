@@ -31,16 +31,6 @@ type Props = {
   onSelectNode: (id: string) => void
 }
 
-function formatTime(value: string | null | undefined) {
-  if (!value) return 'Chưa có dữ liệu'
-
-  const date = new Date(value)
-
-  return Number.isNaN(date.getTime())
-    ? value
-    : date.toLocaleString('vi-VN')
-}
-
 function getStatus(status: string) {
   if (status === 'online') return 'online'
   if (status === 'offline') return 'offline'
@@ -57,24 +47,24 @@ function getWarnings(
   const connection = node.connection_status
 
   if (connection === 'offline') {
-    warnings.push('ESP32 mất kết nối hoặc hết thời gian chờ')
+    warnings.push('ESP32 disconnected or timed out')
   }
 
   if (connection === 'unknown') {
-    warnings.push('Chưa xác định được kết nối ESP32')
+    warnings.push('ESP32 connection status unknown')
   }
 
   if (connection === 'online') {
     if (node.sensor_health === 'fault') {
-      warnings.push('SHT31 đang gặp lỗi')
+      warnings.push('SHT31 sensor fault detected')
     }
 
     if (node.telemetry_status === 'stale') {
-      warnings.push('Dữ liệu cảm biến đã cũ')
+      warnings.push('Sensor telemetry is stale')
     }
 
     if (node.telemetry_status === 'no_data') {
-      warnings.push('Chưa có dữ liệu cảm biến')
+      warnings.push('No sensor telemetry received yet')
     }
   }
 
@@ -86,13 +76,13 @@ function getWarnings(
   ) {
     if (reading.temperature_c >= tempLimit) {
       warnings.push(
-        `Nhiệt độ vượt ngưỡng thử nghiệm ${tempLimit}°C`
+        `Temperature exceeded test threshold ${tempLimit}°C`
       )
     }
 
     if (reading.mq2_raw >= mq2Limit) {
       warnings.push(
-        `MQ-2 ADC vượt ngưỡng thử nghiệm ${mq2Limit}`
+        `MQ-2 ADC exceeded test threshold ${mq2Limit}`
       )
     }
   }
@@ -111,8 +101,8 @@ export default function NodeOverview({
   >({})
 
   const [failedNodes, setFailedNodes] = useState<string[]>([])
-  const [tempLimit, setTempLimit] = useState(40)
-  const [mq2Limit, setMq2Limit] = useState(2500)
+  const [tempLimit, setTempLimit] = useState(38.5)
+  const [mq2Limit, setMq2Limit] = useState(1800)
   const [onlyWarnings, setOnlyWarnings] = useState(false)
 
   useEffect(() => {
@@ -209,16 +199,7 @@ export default function NodeOverview({
   return (
     <section className="card fs-overview">
       <div className="fs-overview-header">
-        <div>
-          <h2>Multi-Node Monitoring</h2>
-          <p className="muted">
-            Giám sát tất cả ESP32 Node trong FIRE SCOUT
-          </p>
-        </div>
-
-        <span className="fs-live">
-          Auto refresh: 5 seconds
-        </span>
+        <h2>All Sensor Nodes</h2>
       </div>
 
       <div className="fs-controls">
@@ -260,11 +241,6 @@ export default function NodeOverview({
         </label>
       </div>
 
-      <p className="fs-note">
-        Các ngưỡng này chỉ dành cho kiểm thử giao diện,
-        không phải thuật toán phát hiện cháy.
-      </p>
-
       <div className="fs-node-grid">
         {visibleNodes.map((node) => {
           const reading =
@@ -298,27 +274,12 @@ export default function NodeOverview({
                 </span>
               </div>
 
-              <p className="fs-node-subtitle">
-                Last seen: {formatTime(node.last_seen)}
-              </p>
-              <p className="fs-node-subtitle">
-                Connection: {node.connection_status.toUpperCase()}
-              </p>
-
-              <p className="fs-node-subtitle">
-                SHT31: {node.sensor_health.toUpperCase()}
-              </p>
-
-              <p className="fs-node-subtitle">
-                Telemetry: {node.telemetry_status.toUpperCase()}
-              </p>
-
               <div className="fs-metrics">
                 <div>
                   <span>Temperature</span>
                   <strong>
                     {reading
-                      ? reading.temperature_c.toFixed(2)
+                      ? reading.temperature_c.toFixed(1)
                       : '--'}
                     °C
                   </strong>
@@ -328,37 +289,31 @@ export default function NodeOverview({
                   <span>Humidity</span>
                   <strong>
                     {reading
-                      ? reading.humidity_pct.toFixed(2)
+                      ? reading.humidity_pct.toFixed(0)
                       : '--'}
                     %
                   </strong>
                 </div>
 
                 <div>
-                  <span>MQ-2 ADC</span>
+                  <span>MQ-2</span>
                   <strong>
-                    {reading ? reading.mq2_raw : '--'}
+                    {reading ? `${((reading.mq2_raw / 4095) * 3.3).toFixed(2)}V` : '--'}
                   </strong>
                 </div>
               </div>
 
               <p className="fs-node-subtitle">
-                Last reading: {
-                  formatTime(reading?.received_at)
-                }
-              </p>
-
-              <p className="fs-node-subtitle">
-                Position: {
+                Map: {
                   hasMapPosition
-                    ? `${node.map_x}, ${node.map_y} m (${node.map_frame ?? 'map'})`
-                    : 'Chưa có tọa độ'
+                    ? `(${node.map_x}, ${node.map_y} m)`
+                    : 'Not placed'
                 }
               </p>
 
               {failedNodes.includes(node.node_id) && (
                 <div className="fs-warning">
-                  Không tải được dữ liệu mới nhất
+                  Failed to load latest reading
                 </div>
               )}
 
@@ -367,10 +322,6 @@ export default function NodeOverview({
                   ⚠ {warning}
                 </div>
               ))}
-
-              <span className="fs-view-history">
-                Xem biểu đồ lịch sử
-              </span>
             </button>
           )
         })}
@@ -378,7 +329,7 @@ export default function NodeOverview({
 
       {visibleNodes.length === 0 && (
         <p className="muted">
-          Không có node phù hợp với bộ lọc.
+          No nodes match the current filter.
         </p>
       )}
 
@@ -387,7 +338,7 @@ export default function NodeOverview({
 
         {alerts.length === 0 ? (
           <p className="muted">
-            Chưa phát hiện vấn đề theo các quy tắc thử nghiệm.
+            No issues detected under current test rules.
           </p>
         ) : (
           <ul>

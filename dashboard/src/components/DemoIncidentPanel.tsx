@@ -72,9 +72,11 @@ async function requestJSON<T>(
 
 type Props = {
     onMissionSelected: (missionId: string) => void
+    canControl?: boolean
 }
 export default function DemoIncidentPanel({
-    onMissionSelected
+    onMissionSelected,
+    canControl = true
 }: Props) {
     const [alertType, setAlertType] =
         useState<AlertType>('temperature_anomaly')
@@ -203,7 +205,8 @@ export default function DemoIncidentPanel({
                 <button
                     type="button"
                     onClick={triggerAlert}
-                    disabled={busy}
+                    disabled={busy || !canControl}
+                    title={!canControl ? 'Operator login required' : undefined}
                 >
                     {busy ? 'Creating...' : 'Trigger Demo Alert'}
                 </button>

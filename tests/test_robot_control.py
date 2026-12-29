@@ -483,6 +483,88 @@ class TestRobotControlAndClearance(unittest.TestCase):
             qos=1,
         )
 
+    @patch("backend.routes.robots.get_alerting_placed_nodes")
+    @patch("backend.routes.robots.publish_robot_mqtt")
+    def test_mode3_auto_alert_response_fire_and_gas_interlocks(
+        self, mock_pub, mock_alerts
+    ):
+        self._seed_online_fresh_robot()  # robot at (0.5, 0.5)
+
+        gas_alert = {
+            "node_id": "firescout_node_01",
+            "map_id": "live_robot01",
+            "map_x": 2.5,
+            "map_y": 0.5,
+            "state": "POSSIBLE_GAS_LEAK",
+            "label": "Possible Gas Leak",
+            "confidence": 0.79,
+        }
+        fire_alert = {
+            "node_id": "firescout_node_02",
+            "map_id": "live_robot01",
+            "map_x": 0.5,
+            "map_y": 2.5,
+            "state": "POSSIBLE_FIRE",
+            "label": "Possible Fire",
+            "confidence": 0.87,
+        }
+        mock_alerts.return_value = [gas_alert]
+
+        # 1. In default Mode 1 (AUTO_NODE_NAV), must NOT auto-dispatch
+        res_mode1 = robots.evaluate_auto_alert_dispatch("robot01")
+        self.assertFalse(res_mode1["dispatched"])
+        self.assertEqual(res_mode1["reason"], "mode_not_armed")
+        mock_pub.assert_not_called()
+
+        # 2. Switch to Mode 3 (AUTO_ALERT_RESPONSE) -> immediately dispatches on gas leak
+        mode_res = robots.set_robot_mode(
+            "robot01",
+            robots.ModeInput(
+                mode="AUTO_ALERT_RESPONSE", standoff_m=0.6, cooldown_seconds=30
+            ),
+            fake_request(),
+        )
+        self.assertEqual(mode_res["control_mode"], "AUTO_ALERT_RESPONSE")
+        self.assertTrue(mode_res["auto_dispatch"]["dispatched"])
+        self.assertEqual(mode_res["auto_dispatch"]["node_id"], "firescout_node_01")
+        self.assertEqual(mode_res["auto_dispatch"]["alert_state"], "POSSIBLE_GAS_LEAK")
+        self.assertAlmostEqual(
+            mode_res["auto_dispatch"]["target_pose"]["x"], 1.9, places=2
+        )
+
+        # 3. Repeated evaluation on same node while navigating / within cooldown -> blocked
+        mock_pub.reset_mock()
+        res_again = robots.evaluate_auto_alert_dispatch("robot01")
+        self.assertFalse(res_again["dispatched"])
+        self.assertIn(
+            res_again["reason"], ("already_navigating_to_node", "cooldown_active")
+        )
+        mock_pub.assert_not_called()
+
+        # 4. Higher-priority POSSIBLE_FIRE on node_02 preempts gas leak immediately
+        #    and dispatches via NAVIGATE_WAYPOINTS (same path as manual waypoints)
+        mock_alerts.return_value = [gas_alert, fire_alert]
+        res_fire = robots.evaluate_auto_alert_dispatch("robot01")
+        self.assertTrue(res_fire["dispatched"])
+        self.assertEqual(res_fire["node_id"], "firescout_node_02")
+        self.assertEqual(res_fire["alert_state"], "POSSIBLE_FIRE")
+        self.assertEqual(
+            mock_pub.call_args.args[1]["command_type"], "NAVIGATE_WAYPOINTS"
+        )
+        self.assertEqual(len(mock_pub.call_args.args[1]["waypoints"]), 1)
+
+        # 5. E-STOP locks Mode 3 auto-dispatch completely
+        robots.trigger_estop(
+            "robot01",
+            robots.EstopInput(action="STOP", reason="Emergency lock"),
+            fake_request(),
+        )
+        mock_pub.reset_mock()
+        res_estop = robots.evaluate_auto_alert_dispatch("robot01")
+        self.assertFalse(res_estop["dispatched"])
+        self.assertEqual(res_estop["reason"], "estop_active")
+        mock_pub.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

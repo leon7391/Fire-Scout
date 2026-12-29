@@ -3,7 +3,7 @@ import os
 
 from pathlib import Path
 from dotenv import load_dotenv
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.engine import make_url
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -38,6 +38,16 @@ if url.get_backend_name() == "sqlite":
         },
         pool_pre_ping=True
     )
+
+    @event.listens_for(engine, "connect")
+    def _configure_sqlite_pragmas(dbapi_connection, _connection_record):
+        cursor = dbapi_connection.cursor()
+        try:
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA synchronous=NORMAL")
+            cursor.execute("PRAGMA busy_timeout=10000")
+        finally:
+            cursor.close()
 
 else:
     engine = create_engine(

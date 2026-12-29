@@ -76,6 +76,9 @@ def database():
         timeout=10
     )
     db.row_factory = sqlite3.Row
+    db.execute("PRAGMA journal_mode=WAL")
+    db.execute("PRAGMA synchronous=NORMAL")
+    db.execute("PRAGMA busy_timeout=10000")
 
     try:
         db.execute("""

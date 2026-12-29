@@ -17,7 +17,8 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from ..auth import require_operator
-from ..database import fetch_one
+from ..database import fetch_all, fetch_one
+from ..fire_assessment import analyze_fire_condition, reading_mq2_voltage
 
 
 router = APIRouter(
@@ -72,7 +73,9 @@ class InspectInput(BaseModel):
 
 
 class ModeInput(BaseModel):
-    mode: Literal["AUTO_NODE_NAV", "MANUAL_WASD"]
+    mode: Literal["AUTO_NODE_NAV", "MANUAL_WASD", "AUTO_ALERT_RESPONSE"]
+    standoff_m: float | None = Field(default=None, ge=0.0, le=3.0)
+    cooldown_seconds: int | None = Field(default=None, ge=5, le=300)
 
 
 class TeleopInput(BaseModel):
@@ -86,11 +89,12 @@ class TeleopInput(BaseModel):
 
 class NavigateToNodeInput(BaseModel):
     node_id: str = Field(min_length=1, max_length=64)
-    standoff_m: float = Field(default=0.80, ge=0.20, le=3.00)
+    standoff_m: float = Field(default=0.1, ge=0.0, le=3.00)
     command_type: Literal[
+        "NAVIGATE_WAYPOINTS",
         "NAVIGATE_TO_POSE",
         "NAVIGATE_AND_INSPECT",
-    ] = "NAVIGATE_AND_INSPECT"
+    ] = "NAVIGATE_WAYPOINTS"
     ttl_seconds: int = Field(default=120, ge=15, le=600)
 
 
@@ -118,6 +122,8 @@ _MQTT_LOCK = threading.Lock()
 _MQTT_CLIENT = None
 _TELEOP_STOP_LOCK = threading.Lock()
 _TELEOP_CLIENT_STATE: dict[str, dict] = {}
+_AUTO_DISPATCH_LOCK = threading.Lock()
+AUTO_ALERT_TRIGGER_STATES = ("POSSIBLE_FIRE", "POSSIBLE_GAS_LEAK")
 
 
 def require_localhost(request: Request) -> None:
@@ -190,7 +196,12 @@ def ensure_control_table(db: sqlite3.Connection) -> None:
             last_waypoint_index INTEGER,
             last_waypoint_total INTEGER,
             last_missed_waypoints_json TEXT,
-            last_command_at TEXT
+            last_command_at TEXT,
+            auto_standoff_m REAL NOT NULL DEFAULT 0.1,
+            auto_cooldown_s INTEGER NOT NULL DEFAULT 30,
+            last_auto_node_id TEXT,
+            last_auto_state TEXT,
+            last_auto_dispatched_at TEXT
         )
     """)
     cols = {
@@ -202,6 +213,11 @@ def ensure_control_table(db: sqlite3.Connection) -> None:
         "last_waypoint_index": "INTEGER",
         "last_waypoint_total": "INTEGER",
         "last_missed_waypoints_json": "TEXT",
+        "auto_standoff_m": "REAL NOT NULL DEFAULT 0.1",
+        "auto_cooldown_s": "INTEGER NOT NULL DEFAULT 30",
+        "last_auto_node_id": "TEXT",
+        "last_auto_state": "TEXT",
+        "last_auto_dispatched_at": "TEXT",
     }
     for col, col_def in additions.items():
         if col not in cols:
@@ -221,6 +237,11 @@ def record_control_state(
     command_status: str,
     command_detail: str,
     edge_id: str | None = None,
+    auto_standoff_m: float | None = None,
+    auto_cooldown_s: int | None = None,
+    last_auto_node_id: str | None = None,
+    last_auto_state: str | None = None,
+    last_auto_dispatched_at: str | None = None,
 ) -> None:
     now_iso = datetime.now(timezone.utc).isoformat()
     db_path = get_db_path()
@@ -229,7 +250,9 @@ def record_control_state(
     with closing(sqlite3.connect(db_path, timeout=5)) as db:
         ensure_control_table(db)
         existing = db.execute(
-            "SELECT control_mode, estop_active, estop_reason, estop_updated_at "
+            "SELECT control_mode, estop_active, estop_reason, estop_updated_at, "
+            "auto_standoff_m, auto_cooldown_s, last_auto_node_id, "
+            "last_auto_state, last_auto_dispatched_at "
             "FROM robot_control_state WHERE robot_id = ?",
             (robot_id,),
         ).fetchone()
@@ -238,6 +261,11 @@ def record_control_state(
         cur_estop = existing[1] if existing else 0
         cur_reason = existing[2] if existing else None
         cur_estop_at = existing[3] if existing else None
+        cur_standoff = float(existing[4]) if existing and existing[4] is not None else 0.1
+        cur_cooldown = int(existing[5]) if existing and existing[5] is not None else 30
+        cur_auto_node = existing[6] if existing else None
+        cur_auto_state = existing[7] if existing else None
+        cur_auto_at = existing[8] if existing else None
 
         if control_mode is not None:
             cur_mode = control_mode
@@ -246,6 +274,17 @@ def record_control_state(
             cur_estop = 1 if estop_active else 0
             cur_reason = estop_reason
             cur_estop_at = now_iso
+
+        if auto_standoff_m is not None:
+            cur_standoff = round(float(auto_standoff_m), 2)
+        if auto_cooldown_s is not None:
+            cur_cooldown = int(auto_cooldown_s)
+        if last_auto_node_id is not None:
+            cur_auto_node = last_auto_node_id
+        if last_auto_state is not None:
+            cur_auto_state = last_auto_state
+        if last_auto_dispatched_at is not None:
+            cur_auto_at = last_auto_dispatched_at
 
         db.execute("""
             INSERT INTO robot_control_state (
@@ -259,9 +298,14 @@ def record_control_state(
                 last_command_status,
                 last_command_detail,
                 last_edge_id,
-                last_command_at
+                last_command_at,
+                auto_standoff_m,
+                auto_cooldown_s,
+                last_auto_node_id,
+                last_auto_state,
+                last_auto_dispatched_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(robot_id) DO UPDATE SET
                 control_mode = excluded.control_mode,
                 estop_active = excluded.estop_active,
@@ -272,7 +316,12 @@ def record_control_state(
                 last_command_status = excluded.last_command_status,
                 last_command_detail = excluded.last_command_detail,
                 last_edge_id = excluded.last_edge_id,
-                last_command_at = excluded.last_command_at
+                last_command_at = excluded.last_command_at,
+                auto_standoff_m = excluded.auto_standoff_m,
+                auto_cooldown_s = excluded.auto_cooldown_s,
+                last_auto_node_id = excluded.last_auto_node_id,
+                last_auto_state = excluded.last_auto_state,
+                last_auto_dispatched_at = excluded.last_auto_dispatched_at
         """, (
             robot_id,
             cur_mode,
@@ -285,6 +334,11 @@ def record_control_state(
             command_detail,
             edge_id,
             now_iso,
+            cur_standoff,
+            cur_cooldown,
+            cur_auto_node,
+            cur_auto_state,
+            cur_auto_at,
         ))
         db.commit()
 
@@ -372,6 +426,15 @@ def compute_control_state(ctrl_row: dict | None) -> dict:
             "estop_reason": None,
             "estop_updated_at": None,
             "last_command": None,
+            "auto_alert": {
+                "enabled": False,
+                "standoff_m": 0.1,
+                "cooldown_seconds": 30,
+                "trigger_states": list(AUTO_ALERT_TRIGGER_STATES),
+                "last_node_id": None,
+                "last_state": None,
+                "last_dispatched_at": None,
+            },
         }
 
     missed_waypoints = None
@@ -403,8 +466,11 @@ def compute_control_state(ctrl_row: dict | None) -> dict:
     )
 
     mode = ctrl_row.get("control_mode") or "AUTO_NODE_NAV"
-    if mode not in ("AUTO_NODE_NAV", "MANUAL_WASD"):
+    if mode not in ("AUTO_NODE_NAV", "MANUAL_WASD", "AUTO_ALERT_RESPONSE"):
         mode = "AUTO_NODE_NAV"
+
+    raw_standoff = ctrl_row.get("auto_standoff_m")
+    raw_cooldown = ctrl_row.get("auto_cooldown_s")
 
     return {
         "control_mode": mode,
@@ -412,6 +478,15 @@ def compute_control_state(ctrl_row: dict | None) -> dict:
         "estop_reason": ctrl_row.get("estop_reason"),
         "estop_updated_at": ctrl_row.get("estop_updated_at"),
         "last_command": last_cmd,
+        "auto_alert": {
+            "enabled": mode == "AUTO_ALERT_RESPONSE",
+            "standoff_m": float(raw_standoff) if raw_standoff is not None else 0.1,
+            "cooldown_seconds": int(raw_cooldown) if raw_cooldown is not None else 30,
+            "trigger_states": list(AUTO_ALERT_TRIGGER_STATES),
+            "last_node_id": ctrl_row.get("last_auto_node_id"),
+            "last_state": ctrl_row.get("last_auto_state"),
+            "last_dispatched_at": ctrl_row.get("last_auto_dispatched_at"),
+        },
     }
 
 
@@ -773,12 +848,19 @@ def set_robot_mode(robot_id: str, body: ModeInput, request: Request):
         command_type=f"MODE_{body.mode}",
         command_status="MODE_CHANGED",
         command_detail=f"Switched robot control mode to {body.mode}",
+        auto_standoff_m=body.standoff_m,
+        auto_cooldown_s=body.cooldown_seconds,
     )
+
+    auto_result = None
+    if body.mode == "AUTO_ALERT_RESPONSE":
+        auto_result = evaluate_auto_alert_dispatch(robot_id)
 
     return {
         "robot_id": robot_id,
         "control_mode": body.mode,
         "status": "MODE_CHANGED",
+        "auto_dispatch": auto_result,
         "timestamp": now_iso,
     }
 
@@ -1000,21 +1082,33 @@ def navigate_robot_to_node(
     command_id = f"node_{uuid.uuid4().hex[:10]}"
     now = datetime.now(timezone.utc)
     expires_at = (now + timedelta(seconds=body.ttl_seconds)).isoformat()
-
-    payload = {
-        "robot_id": robot_id,
-        "command_id": command_id,
-        "command_type": body.command_type,
-        "frame_id": "map",
-        "target_pose": {
-            "x": round(gx, 4),
-            "y": round(gy, 4),
-            "yaw": round(gyaw, 4),
-        },
-        "edge_id": body.node_id,
-        "expires_at": expires_at,
-        "timestamp": now.isoformat(),
+    target_pose = {
+        "x": round(gx, 4),
+        "y": round(gy, 4),
+        "yaw": round(gyaw, 4),
     }
+
+    if body.command_type == "NAVIGATE_WAYPOINTS":
+        payload = {
+            "robot_id": robot_id,
+            "command_id": command_id,
+            "command_type": "NAVIGATE_WAYPOINTS",
+            "waypoints": [target_pose],
+            "number_of_loops": 0,
+            "edge_id": body.node_id,
+            "timestamp": now.isoformat(),
+        }
+    else:
+        payload = {
+            "robot_id": robot_id,
+            "command_id": command_id,
+            "command_type": body.command_type,
+            "frame_id": "map",
+            "target_pose": target_pose,
+            "edge_id": body.node_id,
+            "expires_at": expires_at,
+            "timestamp": now.isoformat(),
+        }
     publish_robot_mqtt(f"firescout/robot/{robot_id}/command", payload, qos=1)
 
     record_control_state(
@@ -1023,7 +1117,7 @@ def navigate_robot_to_node(
         command_type=body.command_type,
         command_status="DISPATCHED",
         command_detail=(
-            f"Auto-navigating to {body.node_id} "
+            f"Auto-navigating to {body.node_id} via waypoint "
             f"(standoff {body.standoff_m:.2f}m -> {gx:.2f}, {gy:.2f})"
         ),
         edge_id=body.node_id,
@@ -1035,7 +1129,7 @@ def navigate_robot_to_node(
         "command_id": command_id,
         "command_type": body.command_type,
         "node_pose": {"x": float(nx), "y": float(ny)},
-        "target_pose": payload["target_pose"],
+        "target_pose": target_pose,
         "standoff_m": body.standoff_m,
         "travel_distance_m": round(travel_dist, 3),
         "expires_at": expires_at,
@@ -1384,3 +1478,263 @@ def send_robot_waypoints(
         "loops": body.loops,
         "status": "DISPATCHED",
     }
+
+
+def _compute_node_states_for_auto(node: dict, now: datetime) -> dict:
+    node_timeout = int(os.getenv("NODE_TIMEOUT_SECONDS", "15"))
+    telem_timeout = int(os.getenv("TELEMETRY_TIMEOUT_SECONDS", "8"))
+    hb_timeout = int(os.getenv("HEARTBEAT_TIMEOUT_SECONDS", "15"))
+
+    telem_age = parse_age_seconds(node.get("last_seen"), now)
+    hb_age = parse_age_seconds(node.get("last_heartbeat_at"), now)
+    valid_ages = [a for a in (telem_age, hb_age) if a is not None and a >= -5]
+
+    if node.get("status") == "offline":
+        conn = "offline"
+    elif not valid_ages:
+        conn = "unknown"
+    elif min(valid_ages) <= node_timeout:
+        conn = "online"
+    else:
+        conn = "offline"
+
+    if telem_age is None:
+        telem = "no_data"
+    elif -5 <= telem_age <= telem_timeout:
+        telem = "fresh"
+    else:
+        telem = "stale"
+
+    sht31_ok = node.get("sht31_ok")
+    hb_fresh = hb_age is not None and -5 <= hb_age <= hb_timeout
+    if conn != "online" or not hb_fresh or sht31_ok is None:
+        health = "unknown"
+    elif sht31_ok == 1:
+        health = "ok"
+    else:
+        health = "fault"
+
+    return {
+        "connection_status": conn,
+        "telemetry_status": telem,
+        "sensor_health": health,
+    }
+
+
+def get_alerting_placed_nodes(now: datetime | None = None) -> list[dict]:
+    """
+    Return placed ESP32 nodes currently triggering POSSIBLE_FIRE or POSSIBLE_GAS_LEAK
+    with fresh telemetry, ordered by severity priority (POSSIBLE_FIRE first).
+    """
+    current = now or datetime.now(timezone.utc)
+    try:
+        nodes = fetch_all("SELECT * FROM sensor_nodes ORDER BY node_id")
+    except Exception:
+        return []
+
+    alerts: list[dict] = []
+    for raw_node in nodes:
+        node = dict(raw_node)
+        nx = node.get("map_x")
+        ny = node.get("map_y")
+        if nx is None or ny is None:
+            continue
+        try:
+            fx = float(nx)
+            fy = float(ny)
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(fx) and math.isfinite(fy)):
+            continue
+
+        node.update(_compute_node_states_for_auto(node, current))
+        recent = fetch_all(
+            """
+            SELECT *
+            FROM sensor_readings
+            WHERE node_id = :node_id
+            ORDER BY id DESC
+            LIMIT 20
+            """,
+            {"node_id": node["node_id"]},
+        )
+        chronological = list(reversed(recent))
+        for item in chronological:
+            item["mq2_voltage"] = reading_mq2_voltage(item)
+
+        assessment = analyze_fire_condition(node, chronological)
+        if (
+            assessment.get("data_fresh")
+            and assessment.get("state") in AUTO_ALERT_TRIGGER_STATES
+        ):
+            alerts.append(
+                {
+                    "node_id": node["node_id"],
+                    "map_id": node.get("map_id"),
+                    "map_x": fx,
+                    "map_y": fy,
+                    "state": assessment["state"],
+                    "label": assessment["label"],
+                    "confidence": float(assessment.get("confidence") or 0.0),
+                }
+            )
+
+    priority = {"POSSIBLE_FIRE": 0, "POSSIBLE_GAS_LEAK": 1}
+    alerts.sort(key=lambda a: (priority.get(a["state"], 9), -a["confidence"], a["node_id"]))
+    return alerts
+
+
+def evaluate_auto_alert_dispatch(
+    robot_id: str = "robot01",
+    now: datetime | None = None,
+) -> dict:
+    """
+    Mode 3 (AUTO_ALERT_RESPONSE) autonomous safety dispatch loop.
+    Checks all safety interlocks and automatically sends NAVIGATE_AND_INSPECT
+    to the highest-priority placed ESP32 node reporting POSSIBLE_FIRE or POSSIBLE_GAS_LEAK.
+    """
+    current = now or datetime.now(timezone.utc)
+
+    with _AUTO_DISPATCH_LOCK:
+        rows = fetch_robot_rows(robot_id)
+        if not rows:
+            return {"dispatched": False, "reason": "robot_not_found"}
+
+        row, obs_row, ctrl_row, coll_row = rows[0]
+        state = compute_robot_state(row, obs_row, ctrl_row, coll_row, now=current)
+        ctrl = state["control"]
+
+        if ctrl["control_mode"] != "AUTO_ALERT_RESPONSE":
+            return {"dispatched": False, "reason": "mode_not_armed"}
+
+        if ctrl["estop_active"]:
+            return {"dispatched": False, "reason": "estop_active"}
+
+        if not state["is_online"]:
+            return {"dispatched": False, "reason": "robot_offline"}
+
+        if not state["pose_fresh"] or state["pose"] is None:
+            return {"dispatched": False, "reason": f"pose_{state['pose_reason']}"}
+
+        candidates = get_alerting_placed_nodes(now=current)
+        if not candidates:
+            return {"dispatched": False, "reason": "no_active_alert_node"}
+
+        rx = state["pose"]["x"]
+        ry = state["pose"]["y"]
+
+        # Sort equal-priority alerts by nearest robot travel distance
+        priority = {"POSSIBLE_FIRE": 0, "POSSIBLE_GAS_LEAK": 1}
+        candidates.sort(
+            key=lambda a: (
+                priority.get(a["state"], 9),
+                math.hypot(a["map_x"] - rx, a["map_y"] - ry),
+            )
+        )
+        target = candidates[0]
+        node_id = target["node_id"]
+        alert_state = target["state"]
+        alert_label = target["label"]
+
+        auto_cfg = ctrl["auto_alert"]
+        standoff_m = float(auto_cfg["standoff_m"])
+        cooldown_s = int(auto_cfg["cooldown_seconds"])
+        last_auto_node = auto_cfg.get("last_node_id")
+        last_auto_state = auto_cfg.get("last_state")
+        last_auto_at = auto_cfg.get("last_dispatched_at")
+
+        upgrading_to_fire = (
+            alert_state == "POSSIBLE_FIRE"
+            and last_auto_state != "POSSIBLE_FIRE"
+        )
+
+        # Do not spam while Nav2 is already navigating to the same alerting node
+        last_cmd = ctrl.get("last_command")
+        if last_cmd and last_cmd.get("edge_id") == node_id and not upgrading_to_fire:
+            cmd_status = str(last_cmd.get("status") or "").upper()
+            cmd_age = parse_age_seconds(last_cmd.get("updated_at"), current)
+            if (
+                cmd_status in ("DISPATCHED", "ACCEPTED", "IN_PROGRESS")
+                and cmd_age is not None
+                and cmd_age < 120.0
+            ):
+                return {
+                    "dispatched": False,
+                    "reason": "already_navigating_to_node",
+                    "node_id": node_id,
+                }
+
+        # Enforce cooldown on re-dispatching the same node
+        if last_auto_node == node_id and last_auto_at and not upgrading_to_fire:
+            auto_age = parse_age_seconds(last_auto_at, current)
+            if auto_age is not None and auto_age < cooldown_s:
+                return {
+                    "dispatched": False,
+                    "reason": "cooldown_active",
+                    "node_id": node_id,
+                    "cooldown_remaining_s": round(cooldown_s - auto_age, 1),
+                }
+
+        gx, gy, gyaw, travel_dist = compute_node_standoff_goal(
+            rx,
+            ry,
+            target["map_x"],
+            target["map_y"],
+            standoff_m,
+        )
+        if travel_dist > MAX_GOAL_DISTANCE_M:
+            return {
+                "dispatched": False,
+                "reason": "distance_exceeded",
+                "node_id": node_id,
+                "distance_m": round(travel_dist, 2),
+            }
+
+        command_id = f"auto_{uuid.uuid4().hex[:10]}"
+        now_iso = current.isoformat()
+        target_pose = {
+            "x": round(gx, 4),
+            "y": round(gy, 4),
+            "yaw": round(gyaw, 4),
+        }
+
+        # Use the exact same NAVIGATE_WAYPOINTS (FollowWaypoints) path as manual
+        # Waypoints so navigation to the alerting node behaves identically.
+        payload = {
+            "robot_id": robot_id,
+            "command_id": command_id,
+            "command_type": "NAVIGATE_WAYPOINTS",
+            "waypoints": [target_pose],
+            "number_of_loops": 0,
+            "edge_id": node_id,
+            "timestamp": now_iso,
+        }
+        publish_robot_mqtt(f"firescout/robot/{robot_id}/command", payload, qos=1)
+
+        record_control_state(
+            robot_id,
+            command_id=command_id,
+            command_type="NAVIGATE_WAYPOINTS",
+            command_status="DISPATCHED",
+            command_detail=(
+                f"Mode 3 waypoint dispatch to {node_id} on {alert_label} "
+                f"(standoff {standoff_m:.2f}m -> {gx:.2f}, {gy:.2f})"
+            ),
+            edge_id=node_id,
+            last_auto_node_id=node_id,
+            last_auto_state=alert_state,
+            last_auto_dispatched_at=now_iso,
+        )
+
+        return {
+            "dispatched": True,
+            "robot_id": robot_id,
+            "node_id": node_id,
+            "alert_state": alert_state,
+            "alert_label": alert_label,
+            "command_id": command_id,
+            "command_type": "NAVIGATE_WAYPOINTS",
+            "target_pose": target_pose,
+            "standoff_m": standoff_m,
+            "travel_distance_m": round(travel_dist, 3),
+        }

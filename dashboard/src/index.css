@@ -209,7 +209,28 @@ select {
   color: var(--text);
 }
 
+.login-trigger-btn {
+  background: var(--accent);
+  color: #ffffff;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius-sm);
+  padding: 5px 10px;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.login-trigger-btn:hover {
+  background: var(--accent-hover);
+}
+
 .readonly-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
   padding: 10px 14px;
   border-radius: var(--radius-sm);
   background: var(--surface);

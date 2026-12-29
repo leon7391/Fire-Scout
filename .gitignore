@@ -36,4 +36,5 @@ data/demo_missions.sqlite3-*
 # FIRE SCOUT demo database
 data/*.sqlite3
 data/*.sqlite3-*
+data/backups/
 __pycache__/

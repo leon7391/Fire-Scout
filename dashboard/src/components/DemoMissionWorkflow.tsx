@@ -63,10 +63,12 @@ async function api<T>(
 type Props = {
   selectedMissionId: string | null
   onEvidenceSubmitted: () => void
+  canControl?: boolean
 }
 export default function DemoMissionWorkflow({
   selectedMissionId,
-  onEvidenceSubmitted
+  onEvidenceSubmitted,
+  canControl = true
 }: Props) {
   const [mission, setMission] = useState<Mission | null>(null)
   const [evidence, setEvidence] = useState<Evidence | null>(null)
@@ -226,7 +228,8 @@ export default function DemoMissionWorkflow({
       <div className="fs-demo-buttons">
         <button
           type="button"
-          disabled={busy || active}
+          disabled={busy || active || !canControl}
+          title={!canControl ? 'Operator login required' : undefined}
           onClick={createMission}
         >
           Create Demo Mission
@@ -234,7 +237,8 @@ export default function DemoMissionWorkflow({
 
         <button
           type="button"
-          disabled={busy || mission?.status !== 'PENDING'}
+          disabled={busy || !canControl || mission?.status !== 'PENDING'}
+          title={!canControl ? 'Operator login required' : undefined}
           onClick={startMission}
         >
           Start Mission
@@ -313,7 +317,8 @@ export default function DemoMissionWorkflow({
       <div className="fs-demo-buttons">
         <button
           type="button"
-          disabled={busy || mission?.status !== 'IN_PROGRESS'}
+          disabled={busy || !canControl || mission?.status !== 'IN_PROGRESS'}
+          title={!canControl ? 'Operator login required' : undefined}
           onClick={verifyMission}
         >
           Submit Simulated Evidence
